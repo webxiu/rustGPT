@@ -4,16 +4,17 @@ webGPT 的 Rust 桌面版：字符级 GPT，**手写反向传播**（不用 torc
 
 - 算法逻辑对齐 [nanoGPT](https://github.com/karpathy/nanoGPT) / 本仓库的 JS 版 `../webGPT`
 - 界面结构照抄网页版：左边选工作目录 / 选数据集 / 填参数 / 三个动作，中间实时日志 + loss 曲线，右边生成结果
-- **工作目录各用各的**：默认就是本项目目录，`data/` 和 `out-rustgpt-*/` 都落在里面，不往 webGPT 里写（详见第 4 节）
+- **工作目录各用各的**：默认就是本项目目录，`data/` 和 `output/`（训练结果统一收在这里）都落在里面，不往 webGPT 里写（详见第 4 节）
 - 视觉是深色圆角卡片：三档底色拉开层级（窗口 / 卡片 / 输入框），卡片 12px、控件 7px 圆角，无渐变、无阴影
 - 日志用等宽字体把 `iter NNNN` 补齐成定宽、单行截断带斑马纹，一屏只画最近 800 行
 - 数字参数框删空后会显示「范围 x~y」的占位提示；建词表把源文本存成数据集目录里的 `input.txt`，
   所以重开软件后选中旧数据集、直接点「建词表」就能重建，不必重新选文件
+- 数据集不用起名：传文件自动叫 **文件名__内容hash**（sha256 前 10 位，与 webGPT 网页版同一条规则），
+  粘贴文字自动叫 **文本__内容hash**；同一文件重传 = 落回同一目录原地重建
 - 训练产物（`train.bin` / `meta.json` / `ckpt.json`）与网页版**格式双向通用**，要互读就把文件拷进自己目录
 
 > 命名说明：Cargo 包名要求 snake_case，所以 `[package] name = "rustGPT"`、
-> 可执行文件叫 `rustgpt.exe`；对外可见的文字（窗口标题、帮助、日志里的 `runtime` 字段、
-> 输出目录前缀 `out-rustgpt-`）统一写 RustGPT。
+> 可执行文件叫 `rustgpt.exe`；对外可见的文字（窗口标题、帮助、日志里的 `runtime` 字段）统一写 RustGPT。
 
 ---
 
@@ -107,8 +108,10 @@ rfd = "0.15"           # 「浏览…」文件对话框
 cargo run --release          # 或者双击 target\release\rustgpt.exe
 ```
 
-窗口分三块：左栏数据集/训练参数/生成参数，中间运行日志 + loss 折线，右栏生成结果。
-顶栏有「梯度自检」和「刷新」；训练过程中顶栏会显示 `iter/总轮数` 和当前 loss。
+窗口分三块：左栏数据集/训练参数/生成参数，中间运行日志 + loss 折线，右边生成结果。
+顶栏有「梯度自检」「刷新」和跑任务时才可点的「停止」——协作式取消：训练把**当前这一轮**
+跑完就存盘退出，进度不丢，勾上「续训」可以接着跑；训练过程中顶栏会显示 `iter/总轮数` 和当前 loss。
+运行日志标题栏有「清空」。
 
 ### 命令行
 
@@ -125,14 +128,14 @@ cargo run --release          # 或者双击 target\release\rustgpt.exe
 # gradcheck —— 没有任何参数，模型写死在 gradcheck.rs 里；通过退出码 0，不通过 1
 cargo run --release -- gradcheck
 
-# prepare —— --input 必填；--dataset 一定要用新名字，填已存在的名字会覆盖那份的 train.bin / val.bin
+# prepare —— --input 必填；--dataset 可选，不给就自动 = 文件名__内容hash（同名文件重跑覆盖重建）
 cargo run --release -- prepare --root=E:\develop\server\python\rustGPT --input=E:\develop\server\python\webGPT\data\shakespeare_char\input.txt --dataset=demo_shakespeare
 
 # train —— 27 个参数全展开（这组值实测 120 轮：loss 4.2118 -> 2.5656，val 2.5595）
-cargo run --release -- train --root=E:\develop\server\python\rustGPT --dataset=shakespeare_char --out_dir=out-rustgpt-shakespeare_char --max_iters=120 --batch_size=12 --gradient_accumulation_steps=1 --block_size=128 --n_layer=4 --n_head=4 --n_embd=128 --dropout=0.2 --bias=false --learning_rate=1e-3 --warmup_iters=6 --lr_decay_iters=120 --min_lr=1e-4 --decay_lr=true --eval_interval=60 --eval_iters=20 --log_interval=10 --weight_decay=0.1 --beta1=0.9 --beta2=0.95 --grad_clip=1.0 --seed=1337 --resume=false --final_sample_tokens=120
+cargo run --release -- train --root=E:\develop\server\python\rustGPT --dataset=shakespeare_char --out_dir=output/shakespeare_char --max_iters=120 --batch_size=12 --gradient_accumulation_steps=1 --block_size=128 --n_layer=4 --n_head=4 --n_embd=128 --dropout=0.2 --bias=false --learning_rate=1e-3 --warmup_iters=6 --lr_decay_iters=120 --min_lr=1e-4 --decay_lr=true --eval_interval=60 --eval_iters=20 --log_interval=10 --weight_decay=0.1 --beta1=0.9 --beta2=0.95 --grad_clip=1.0 --seed=1337 --resume=false --final_sample_tokens=120
 
 # sample —— 9 个参数全展开（--seed 填回同一个数就能复现同一段文字）
-cargo run --release -- sample --root=E:\develop\server\python\rustGPT --out_dir=out-rustgpt-shakespeare_char --dataset=shakespeare_char --prompt="KING:" --num_samples=2 --max_new_tokens=200 --temperature=0.8 --top_k=200 --seed=7
+cargo run --release -- sample --root=E:\develop\server\python\rustGPT --out_dir=output/shakespeare_char --dataset=shakespeare_char --prompt="KING:" --num_samples=2 --max_new_tokens=200 --temperature=0.8 --top_k=200 --seed=7
 ```
 
 #### train 参数全表
@@ -143,7 +146,7 @@ cargo run --release -- sample --root=E:\develop\server\python\rustGPT --out_dir=
 | --- | --- | --- |
 | `--root=` | RustGPT 自己的项目目录（exe 往上找带 `Cargo.toml` 的那层） | 数据集和模型输出的根目录 |
 | `--dataset=` | `shakespeare_char` | 读 `<root>/data/<名字>/train.bin、val.bin、meta.json` |
-| `--out_dir=` | `out-rustgpt-<dataset>` | 相对 `--root`；写绝对路径也认 |
+| `--out_dir=` | `output/<dataset>` | 不写时收进 `<root>/output/<数据集名>/`（与 `data/` 一一对应）；显式给的相对路径相对 `--root` 解析，写绝对路径也认 |
 | `--max_iters=` | `5000` | 总训练轮数 |
 | `--batch_size=` | `12` | 每轮并行序列数 |
 | `--gradient_accumulation_steps=` | `1` | 累积几个 micro-batch 再更新，等效 batch = 两者乘积 |
@@ -177,7 +180,7 @@ cargo run --release -- sample --root=E:\develop\server\python\rustGPT --out_dir=
 | 参数 | CLI 默认值 | 说明 |
 | --- | --- | --- |
 | `--root=` | 同上，RustGPT 自己的项目目录 | 找不到词表时会去 `<root>/data` 兜底 |
-| `--out_dir=`（或 `--out=`） | `out` | 从里面的 `ckpt.json` 读模型 |
+| `--out_dir=`（或 `--out=`） | `output/` 下恰好只有一个模型目录时直接用它；多个/零个则报错列出候选 | 从里面的 `ckpt.json` 读模型 |
 | `--dataset=` | 不写就用 ckpt 记录的 `config.dataset` | ckpt 没记名字时才必须填 |
 | `--prompt=` | 空（从随机 token 开头） | 开头文本 |
 | `--num_samples=` | `2` | 生成几段 |
@@ -188,7 +191,11 @@ cargo run --release -- sample --root=E:\develop\server\python\rustGPT --out_dir=
 
 #### prepare 参数
 
-只认三个：`--input=`（必填）、`--dataset=`（默认取输入文件名去掉扩展名）、`--root=`。
+只认两个必填：`--input=`、`--root=`；`--dataset=` 可选。
+**不给 `--dataset` 就自动命名**：目录名 = `文件名__内容hash` —— 对原始文件字节算 sha256
+取前 10 位，与 webGPT 网页版 server.js 的规则逐字节一致（同一文件重传必定落回同一目录
+覆盖重建，不同文件即使同名也互不影响；界面里粘贴的文字则叫 `文本__内容hash`）。
+显式传 `--dataset=` 就写进指定目录，适合重建旧数据集。
 词表按字符建，train/val 按 9:1 切（`jobs.rs` 里 `data::prepare(&dir, &text, 0.1)`），
 产出 `meta.json` / `train.bin` / `val.bin`，**外加一份 `input.txt`**（源文本原样存档，
 和 webGPT 数据集目录里那份一个角色）。界面里的「建词表」按钮调的是同一套，
@@ -210,7 +217,7 @@ JS 版逐字符一致（实测《人性的弱点》2220 个字符、`train.bin` 
 | `gradcheck` | `✅ 并行一致性（16 线程 vs 1 线程）：loss 差 0.00e0，梯度不一致分量 0 个` → `结论: ✅ 反向传播正确` → `退出码 0` |
 | `prepare` | `字符数: 1,115,394`、`全部字符（65 个，按码点排序）: \n !$&',-.3:;?ABC…z`、`词表大小: 65`、`train: 1,003,854 tokens`、`val: 111,540 tokens`、`输出: …\data\demo_shakespeare\{train.bin, val.bin, meta.json, input.txt}`、`自检解码（val 前 80 个 token）: "?\n\nGREMIO:\nGood morrow…"` |
 | `train` | `参数量: 812,288`、`step 0: train loss 4.2118, val loss 4.2051` → `step 120: train loss 2.5656, val loss 2.5595`、`训练结束：120 iters，用时 0.8 分钟`、`最终 checkpoint: …（4.1 MB）` |
-| `sample` | `加载模型 …\out-rustgpt-shakespeare_char\ckpt.json（4 层 / 4 头 / 隐藏维 128 / 训到 iter 120）`、`（2 段 / 400 个 token，用时 3.59 秒）` |
+| `sample` | `加载模型 …\output\shakespeare_char\ckpt.json（4 层 / 4 头 / 隐藏维 128 / 训到 iter 120）`、`（2 段 / 400 个 token，用时 3.59 秒）` |
 
 两处容易误读的地方：
 
@@ -229,8 +236,9 @@ JS 版逐字符一致（实测《人性的弱点》2220 个字符、`train.bin` 
 工作目录由 `main.rs` 的 `default_root()` 决定：**从 exe 往上找到带 `Cargo.toml` 的那层**，
 也就是 RustGPT 自己的项目目录（上面没有 `Cargo.toml` 时退回当前目录）。所以：
 
-- **数据集**读 `<项目目录>/data/<名字>/`
-- **模型**写到 `<项目目录>/out-rustgpt-<数据集名>/ckpt.json`
+- **数据集**读 `<项目目录>/data/<名字>/`（导入文件自动命名 `文件名__内容hash`，粘贴文字叫 `文本__内容hash`）
+- **模型**统一写到 `<项目目录>/output/<数据集名>/ckpt.json` —— `output/` 与 `data/` 同级、目录名一一对应，
+  所有训练结果收在一起，不再散在项目根
 - 命令行用 `--root=路径` 改根目录；界面上是卡片 0「工作目录」，输入路径或点「浏览…」选目录，
   再按「应用」（任务跑着的时候不给切）
 
@@ -247,11 +255,11 @@ JS 版逐字符一致（实测《人性的弱点》2220 个字符、`train.bin` 
 
 ```powershell
 # RustGPT 读网页版训练出的中文模型（全参数展开）。这条只读 webGPT 的 ckpt，不往里写东西
-cargo run --release -- sample --root=E:\develop\server\python\webGPT --out_dir=out-人性的弱点__ba7450a012 --dataset=人性的弱点__ba7450a012 --prompt="你要记住" --num_samples=2 --max_new_tokens=200 --temperature=0.8 --top_k=200 --seed=7
+cargo run --release -- sample --root=E:\develop\server\python\webGPT --out_dir=output/人性的弱点__ba7450a012 --dataset=人性的弱点__ba7450a012 --prompt="你要记住" --num_samples=2 --max_new_tokens=200 --temperature=0.8 --top_k=200 --seed=7
 
-# 反过来，网页版读 RustGPT 训练出的模型（JS 版的参数名以 webGPT/README.md 为准）
+# 反过来，网页版读 RustGPT 训练出的模型（给绝对路径，直接指向 rustGPT/output/ 下的 ckpt）
 cd E:\develop\server\python\webGPT
-node sample.js --out_dir=out-rustgpt-shakespeare_char --start="KING:" --seed=7
+node sample.js --out_dir=E:\develop\server\python\rustGPT\output\shakespeare_char --start="KING:" --seed=7
 ```
 
 RustGPT 也能**接着网页版的模型继续训**（实测：读 JS 写出的 ckpt → 再训 4 轮 → 写回，loss 连续）。
@@ -260,10 +268,10 @@ RustGPT 也能**接着网页版的模型继续训**（实测：读 JS 写出的 
 ```powershell
 # 词表（训练取 batch 要用）和 ckpt 各拷一份过来
 Copy-Item -Recurse E:\develop\server\python\webGPT\data\人性的弱点__ba7450a012 E:\develop\server\python\rustGPT\data\
-Copy-Item -Recurse E:\develop\server\python\webGPT\out-人性的弱点__ba7450a012 E:\develop\server\python\rustGPT\out-rustgpt-续训试验
+Copy-Item -Recurse E:\develop\server\python\webGPT\output\人性的弱点__ba7450a012 E:\develop\server\python\rustGPT\output\续训试验
 
 # 再续训（全参数。n_layer/n_head/n_embd/block_size/bias/dropout 必须和 ckpt 里的一致）
-cargo run --release -- train --root=E:\develop\server\python\rustGPT --dataset=人性的弱点__ba7450a012 --out_dir=out-rustgpt-续训试验 --resume=true --max_iters=320 --batch_size=12 --gradient_accumulation_steps=1 --block_size=64 --n_layer=4 --n_head=4 --n_embd=128 --dropout=0 --bias=false --learning_rate=1e-3 --warmup_iters=16 --lr_decay_iters=320 --min_lr=1e-4 --decay_lr=true --eval_interval=100 --eval_iters=20 --log_interval=10 --weight_decay=0.1 --beta1=0.9 --beta2=0.95 --grad_clip=1.0 --seed=1337 --final_sample_tokens=0
+cargo run --release -- train --root=E:\develop\server\python\rustGPT --dataset=人性的弱点__ba7450a012 --out_dir=output/续训试验 --resume=true --max_iters=320 --batch_size=12 --gradient_accumulation_steps=1 --block_size=64 --n_layer=4 --n_head=4 --n_embd=128 --dropout=0 --bias=false --learning_rate=1e-3 --warmup_iters=16 --lr_decay_iters=320 --min_lr=1e-4 --decay_lr=true --eval_interval=100 --eval_iters=20 --log_interval=10 --weight_decay=0.1 --beta1=0.9 --beta2=0.95 --grad_clip=1.0 --seed=1337 --final_sample_tokens=0
 ```
 
 注意 `--block_size` / `--bias` 这类**结构参数**续训时不能随便填：模型结构以 ckpt 里的
@@ -284,6 +292,7 @@ cargo run --release -- train --root=E:\develop\server\python\rustGPT --dataset=�
 | `ckpt.rs` | base64(f32LE) 权重字典的存读 | `src/checkpoint.js` |
 | `rng.rs` | mulberry32，与 JS 版逐位一致，所以同 seed 同权重 | `src/rng.js` |
 | `gradcheck.rs` | 数值微分对拍 + 并行一致性检查 | `gradcheck.js` |
+| `hash.rs` | 手写 SHA-256，给数据集自动命名用（不加依赖，与网页版 hash 逐字节一致） | `server.js` 的 `createHash('sha256')` |
 | `jobs.rs` | prepare / train / sample 三个任务，CLI 和界面共用 | `train.js`、`sample.js` |
 | `gui.rs` | egui 界面（圆角卡片主题、中文字体、loss 折线） | `public/index.html` + `app.js` |
 | `main.rs` | 命令行分发 | 各脚本的 argv 解析 |

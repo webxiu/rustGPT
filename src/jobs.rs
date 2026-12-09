@@ -77,6 +77,9 @@ pub struct TrainOpts {
     pub seed: u32,
     pub resume: bool,
     pub final_sample_tokens: usize,
+    /// 界面「停止」的协作式取消标志：训练循环每个 iter 开头检查一次，命中就存盘退出。
+    /// CLI 不传（None），行为跟以前完全一样
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for TrainOpts {
@@ -112,6 +115,7 @@ impl Default for TrainOpts {
             seed: 1337,
             resume: false,
             final_sample_tokens: 120,
+            cancel: None,
         }
     }
 }
@@ -121,6 +125,8 @@ pub struct TrainOutcome {
     pub best_val_loss: f32,
     pub curve: Vec<f32>,
     pub sample: String,
+    /// 中途被「停止」打断时为 true（已完成的进度照常存了盘）
+    pub stopped: bool,
 }
 
 pub fn train(opts: &TrainOpts, rep: &mut Reporter) -> Result<TrainOutcome> {
@@ -196,8 +202,17 @@ pub fn train(opts: &TrainOpts, rep: &mut Reporter) -> Result<TrainOutcome> {
     rep.log(&"=".repeat(72));
     let mut curve: Vec<f32> = Vec::new();
     let mut t0 = Instant::now();
+    let mut stopped = false;
 
     loop {
+        // 「停止」：一轮开始前先看标志；命中的话已完成的部分原样保留，走到末尾统一存盘
+        if let Some(c) = &opts.cancel {
+            if c.load(std::sync::atomic::Ordering::Relaxed) {
+                stopped = true;
+                rep.log(&format!("已请求停止：完成 {} iters，把进度写进 checkpoint…", iter_num));
+                break;
+            }
+        }
         let lr = get_lr(iter_num, &opts.lr);
         opt.lr = lr;
 
@@ -267,18 +282,27 @@ pub fn train(opts: &TrainOpts, rep: &mut Reporter) -> Result<TrainOutcome> {
 
     let total_min = t_start.elapsed().as_secs_f64() / 60.0;
     rep.log(&"=".repeat(72));
-    rep.log(&format!(
-        "训练结束：{} iters，用时 {:.1} 分钟，最好 val loss {:.4}",
-        iter_num - 1,
-        total_min,
-        best_val_loss
-    ));
-    let size = save_ckpt(&ckpt_path, &g, &model, &model_args, opts, iter_num - 1, best_val_loss)?;
+    // 正常跑完时 iter_num 已经多加了一轮；停止时它正好等于已完成的轮数
+    let done = if stopped { iter_num } else { iter_num - 1 };
+    if stopped {
+        rep.log(&format!(
+            "训练停止：完成 {} iters（用时 {:.1} 分钟），最好 val loss {:.4}；进度已存盘，勾「续训」可接着跑",
+            done, total_min, best_val_loss
+        ));
+    } else {
+        rep.log(&format!(
+            "训练结束：{} iters，用时 {:.1} 分钟，最好 val loss {:.4}",
+            iter_num - 1,
+            total_min,
+            best_val_loss
+        ));
+    }
+    let size = save_ckpt(&ckpt_path, &g, &model, &model_args, opts, done, best_val_loss)?;
     rep.log(&format!("最终 checkpoint: {}（{}）", ckpt_path.display(), human_size(size)));
 
-    // ---- 训完顺手说几句话（对应 final_sample_tokens）----
+    // ---- 训完顺手说几句话（对应 final_sample_tokens）；手动停止就不浪费这几十秒了 ----
     let mut sample = String::new();
-    if opts.final_sample_tokens > 0 {
+    if opts.final_sample_tokens > 0 && !stopped {
         sample = generate_with(
             &model,
             &mut g,
@@ -298,7 +322,7 @@ pub fn train(opts: &TrainOpts, rep: &mut Reporter) -> Result<TrainOutcome> {
         rep.log(&"-".repeat(15));
     }
 
-    Ok(TrainOutcome { iters: iter_num - 1, best_val_loss, curve, sample })
+    Ok(TrainOutcome { iters: done, best_val_loss, curve, sample, stopped })
 }
 
 fn save_ckpt(
@@ -498,14 +522,13 @@ pub fn sample(opts: &SampleOpts, rep: &mut Reporter) -> Result<String> {
 /* 建词表 / 读文本                                                        */
 /* -------------------------------------------------------------------- */
 
-/// 读文本文件：优先 UTF-8，失败再试 GBK / Big5（中文 Windows 的 txt 经常是 GBK）
-pub fn read_text(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("读取 {} 失败", path.display()))?;
-    if let Ok(s) = std::str::from_utf8(&bytes) {
+/// 读文本：优先 UTF-8，失败再试 GBK / Big5（中文 Windows 的 txt 经常是 GBK）
+fn decode_text(bytes: &[u8]) -> Result<String> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
         return Ok(strip_bom(s).to_string());
     }
     for enc in [encoding_rs::GBK, encoding_rs::BIG5] {
-        let (cow, _, had_err) = enc.decode(&bytes);
+        let (cow, _, had_err) = enc.decode(bytes);
         if !had_err {
             return Ok(strip_bom(&cow).to_string());
         }
@@ -593,21 +616,63 @@ pub fn report_prepared(
     Ok(())
 }
 
-/// 从文本文件建词表（.txt / .md；.docx / .pdf 目前请用网页版抽取）
+/// 从文本文件建词表（.txt / .md；.docx / .pdf 目前请用网页版抽取）。
+///
+/// `dataset` 传 None 时自动命名：`文件名__内容 sha256 前 10 位`，与 webGPT server.js
+/// 的规则逐字节一致 —— 同一个文件必定落到同一个目录（重传 = 原地重建），
+/// 不同文件即使同名也互不影响；传 Some 则写进指定目录（重建旧数据集 / CLI 显式指定用）。
+/// 返回（词表字符数，实际用的数据集名）
 pub fn prepare_from_file(
     data_root: &Path,
-    dataset: &str,
+    dataset: Option<&str>,
     src: &Path,
     rep: &mut dyn FnMut(&str),
-) -> Result<usize> {
-    let text = read_text(src)?;
+) -> Result<(usize, String)> {
+    // hash 用原始文件字节（和网页版 hash 上传 buffer 的做法一致），解码才是文本
+    let bytes = fs::read(src).with_context(|| format!("读取 {} 失败", src.display()))?;
+    let text = decode_text(&bytes)?;
     if let Some(why) = garbled_reason(&text) {
         bail!("内容看起来是乱码：{}。请换一份文本再导入", why);
     }
-    let dir = data::data_dir(data_root, dataset);
+    let name = dataset
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| auto_dataset_name(&file_base(src), &bytes));
+    let dir = data::data_dir(data_root, &name);
     let vocab = data::prepare(&dir, &text, 0.1)?;
     report_prepared(&dir, &text, &vocab, Some(src), rep)?;
-    Ok(vocab.size())
+    Ok((vocab.size(), name))
+}
+
+/// 数据集目录名 = `文件名__内容 sha256 前 10 位`，与 webGPT 网页版完全同一条规则
+pub fn auto_dataset_name(base: &str, raw: &[u8]) -> String {
+    format!("{}__{}", sanitize_base(base), &crate::hash::sha256_hex(raw)[..10])
+}
+
+/// 文件名 -> 目录名前缀：去扩展名、路径分隔符 / 空白 / 非法字符换成 `-`、
+/// 掐掉首尾的 `-.`、最长 28 字符（webGPT server.js 的 sanitizeFileBase 同款）
+fn file_base(src: &Path) -> String {
+    sanitize_base(
+        &src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+    )
+}
+
+fn sanitize_base(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_whitespace()
+        {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed: String =
+        out.trim_matches(|c| c == '-' || c == '.').chars().take(28).collect();
+    if trimmed.is_empty() {
+        "data".to_string()
+    } else {
+        trimmed
+    }
 }
 
 /* -------------------------------------------------------------------- */
@@ -656,13 +721,14 @@ pub struct ModelInfo {
     pub size: usize,
 }
 
-/// 扫 out-* 目录；只读 ckpt.json 的结尾几 KB（整个文件可能有几十 MB）
+/// 扫 <root>/output/ 下的训练结果（与 data/ 同级统一收着，目录名 = 数据集名）；只读 ckpt.json 头尾各几 KB
+/// （整个文件可能有几十 MB）
 pub fn list_models(root: &Path) -> Vec<ModelInfo> {
     let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(root) {
+    if let Ok(rd) = fs::read_dir(root.join("output")) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with("out") || !e.path().is_dir() {
+            if name.starts_with('.') || !e.path().is_dir() {
                 continue;
             }
             let ck = e.path().join("ckpt.json");
@@ -681,15 +747,22 @@ pub fn list_models(root: &Path) -> Vec<ModelInfo> {
 fn peek_ckpt(path: &Path) -> Option<(i64, f32, String)> {
     let len = fs::metadata(path).ok()?.len();
     let take = len.min(8192);
-    let mut buf = vec![0u8; take as usize];
     use std::io::{Read, Seek, SeekFrom};
     let mut f = fs::File::open(path).ok()?;
-    f.seek(SeekFrom::End(-(take as i64))).ok()?;
-    f.read_exact(&mut buf).ok()?;
-    let tail = String::from_utf8_lossy(&buf).to_string();
-    let iter_num = find_num(&tail, "iter_num")? as i64;
-    let best = find_num(&tail, "best_val_loss").unwrap_or(0.0) as f32;
-    let dataset = find_str(&tail, "dataset").unwrap_or_default();
+    let mut head = vec![0u8; take as usize];
+    f.read_exact(&mut head).ok()?;
+    // 头尾各读一块：本项目写的 ckpt 按字母序把 iter_num / dataset 排在文件头部，
+    // 网页版 JS 写的排在尾部——两边格式互通，所以两头都要认
+    let mut text = String::from_utf8_lossy(&head).to_string();
+    if len > take {
+        let mut tail = vec![0u8; take as usize];
+        f.seek(SeekFrom::End(-(take as i64))).ok()?;
+        f.read_exact(&mut tail).ok()?;
+        text.push_str(&String::from_utf8_lossy(&tail));
+    }
+    let iter_num = find_num(&text, "iter_num")? as i64;
+    let best = find_num(&text, "best_val_loss").unwrap_or(0.0) as f32;
+    let dataset = find_str(&text, "dataset").unwrap_or_default();
     Some((iter_num, best, dataset))
 }
 
