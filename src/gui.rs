@@ -1,0 +1,1181 @@
+//! gui.rs —— 对应 webGPT 的 public/index.html + app.js，桌面版
+//!
+//! 视觉：深色 + 圆角卡片。底色分三档（窗口 / 卡片 / 输入框）靠明暗拉开层级，
+//! 控件 7px 圆角、卡片 12px 圆角，参数排成「标签 | 控件」两列，
+//! 日志用等宽字体把 `iter NNNN` 补齐成定宽，整块就是一张对齐的表。
+//! 交互结构和网页版一致：左边选工作目录 / 选数据集 / 填参数 / 三个动作，中间实时日志，右边生成结果。
+
+use crate::jobs::{self, DatasetInfo, ModelInfo, Progress, Reporter};
+use crate::optim::LrConfig;
+use anyhow::Result;
+use eframe::egui::{self, Color32, FontData, FontFamily, RichText, ScrollArea, Stroke, Vec2};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// 底色只有这三档：BG 是窗口和面板，CARD 是卡片和日志行，FIELD 是输入框里的井。
+/// 分层全靠明暗，不靠描边和阴影。文字一律往亮了调：BG 才 21 的灰度，
+/// TEXT 不到 240、MUTED 不到 170 就发闷看不清。
+const BG: Color32 = Color32::from_rgb(21, 23, 27);
+const CARD: Color32 = Color32::from_rgb(31, 34, 40);
+const CARD_ALT: Color32 = Color32::from_rgb(37, 41, 48); // 日志斑马纹 / 禁用态
+const FIELD: Color32 = Color32::from_rgb(15, 17, 21);
+const LINE_C: Color32 = Color32::from_rgb(52, 57, 66);
+const TEXT: Color32 = Color32::from_rgb(240, 242, 246);
+const MUTED: Color32 = Color32::from_rgb(172, 180, 192);
+const ACCENT: Color32 = Color32::from_rgb(96, 165, 250);
+/// 强调色压暗一档：主按钮描边、序号小块、选中态底
+const ACCENT_DIM: Color32 = Color32::from_rgb(52, 82, 118);
+/// 强调色这支蓝本身够亮，主按钮上的字必须是深色，白字压上去对比不足
+const ON_ACCENT: Color32 = Color32::from_rgb(11, 13, 17);
+const WARN: Color32 = Color32::from_rgb(240, 190, 110);
+const ERR: Color32 = Color32::from_rgb(245, 130, 130);
+const OK: Color32 = Color32::from_rgb(112, 202, 148);
+
+/// 圆角两档：卡片 12、控件 7。下拉菜单和 tooltip 跟着这两档走，
+/// 否则卡片是圆的、弹出来一层方盒子，很割裂
+const R_CARD: u8 = 12;
+const R_WIDGET: u8 = 7;
+
+/// 日志最多留这么多行，否则训练几千轮以后界面会越来越卡
+const MAX_LOG_LINES: usize = 2500;
+/// 但一屏只画最近这么多行：几千行全铺出来既卡，也是一堵看不完的文字墙
+const LOG_VIEW: usize = 800;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Ok,
+    Warn,
+    Err,
+    Muted,
+}
+
+impl Level {
+    fn color(self) -> Color32 {
+        match self {
+            Level::Ok => OK,
+            Level::Warn => WARN,
+            Level::Err => ERR,
+            Level::Muted => MUTED,
+            Level::Info => TEXT,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Preparing,
+    Training,
+    Sampling,
+    Checking,
+}
+
+enum Msg {
+    Line(Level, String),
+    Prog(usize, usize, f32),
+    Curve(Vec<f32>),
+    Result(String),
+    Finished { ok: bool, what: String, focus: Option<String> },
+}
+
+pub struct App {
+    /// 真正在用的工作目录：`<root>/data/<名字>/` 读词表，`<root>/out-rustgpt-<名字>/` 写模型。
+    /// 每个项目各用各的目录，默认就是 RustGPT 自己这一层，不借用 webGPT 的
+    root: PathBuf,
+    /// 界面上「工作目录」输入框里的内容。和 root 分开存：按了「应用」才真的切目录，
+    /// 否则边打字边重扫 data/ 列表会一直闪
+    root_draft: String,
+    phase: Phase,
+    datasets: Vec<DatasetInfo>,
+    dataset: String,
+    models: Vec<ModelInfo>,
+    model: String,
+
+    // 训练参数
+    batch_size: usize,
+    grad_accum: usize,
+    block_size: usize,
+    n_layer: usize,
+    n_head: usize,
+    n_embd: usize,
+    dropout: f32,
+    bias: bool,
+    learning_rate: f32,
+    max_iters: usize,
+    eval_interval: usize,
+    log_interval: usize,
+    resume: bool,
+    seed: String,
+
+    // 生成参数
+    num_samples: usize,
+    max_new_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    sample_seed: String,
+    prompt: String,
+
+    // 导入文本
+    import_path: String,
+    paste_text: String,
+
+    /// 数字参数框里的草稿。参数本体还是 usize/f32，草稿只管「正在打的字」：
+    /// 打字过程中草稿能解析成合法数就实时回写，解析不了就保留旧值，
+    /// 失焦时草稿回填成参数真值 —— 这样删空后框里能显示「范围 x~y」的占位提示
+    num_drafts: HashMap<String, String>,
+
+    // 输出
+    log: Vec<(Level, String)>,
+    result: String,
+    curve: Vec<f32>,
+    progress: (usize, usize),
+    prog_loss: f32,
+    /// 左侧面板的滚动位置还要不要钉在顶部（还剩这么多帧）。卡片是 Frame 套 ScrollArea，
+    /// 头几帧内容高度还没量准，滚动区会停在中间，一打开就看不见第一张「数据集」卡片
+    pin_side_top: u8,
+
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> App {
+        apply_style(&cc.egui_ctx);
+        let (tx, rx) = channel();
+        let root = crate::default_root();
+        let root_draft = root.display().to_string();
+        let mut app = App {
+            root,
+            root_draft,
+            phase: Phase::Idle,
+            datasets: vec![],
+            dataset: String::new(),
+            models: vec![],
+            model: String::new(),
+            batch_size: 12,
+            grad_accum: 1,
+            block_size: 128,
+            n_layer: 4,
+            n_head: 4,
+            n_embd: 128,
+            dropout: 0.2,
+            bias: false,
+            learning_rate: 1e-3,
+            max_iters: 2000,
+            eval_interval: 500,
+            log_interval: 10,
+            resume: false,
+            seed: "1337".into(),
+            num_samples: 2,
+            max_new_tokens: 200,
+            temperature: 0.8,
+            top_k: 200,
+            sample_seed: String::new(),
+            prompt: String::new(),
+            import_path: String::new(),
+            paste_text: String::new(),
+            num_drafts: HashMap::new(),
+            log: Vec::new(),
+            result: String::new(),
+            curve: Vec::new(),
+            progress: (0, 0),
+            prog_loss: 0.0,
+            pin_side_top: 4,
+            tx,
+            rx,
+        };
+        app.refresh_list();
+        app.line(Level::Muted, &format!("工作目录：{}", app.root.display()));
+        app.line(Level::Muted, "每个项目各用各的目录，不往 webGPT 里写");
+        app.line(Level::Muted, "ckpt 格式和网页版相同，要读那边的模型就把整个 out-* 目录拷过来");
+        if app.datasets.is_empty() {
+            app.line(Level::Warn, "这个目录的 data/ 下还没有数据集，请先导入一份 .txt / .md");
+        }
+        app
+    }
+
+    /* ---------------- 小工具 ---------------- */
+
+    fn line(&mut self, level: Level, s: &str) {
+        if self.log.len() >= MAX_LOG_LINES {
+            let drop = self.log.len() - MAX_LOG_LINES + 1;
+            self.log.drain(..drop);
+            self.log.insert(0, (Level::Muted, format!("…（前面 {} 行已截断）", drop)));
+        }
+        for sub in s.lines() {
+            self.log.push((level, sub.to_string()));
+        }
+    }
+
+    fn refresh_list(&mut self) {
+        self.datasets = jobs::list_datasets(&self.root);
+        if !self.datasets.iter().any(|d| d.name == self.dataset) {
+            self.dataset = self
+                .datasets
+                .iter()
+                .find(|d| d.has_bins)
+                .or(self.datasets.first())
+                .map(|d| d.name.clone())
+                .unwrap_or_default();
+        }
+        self.models = jobs::list_models(&self.root);
+        if !self.models.iter().any(|m| m.name == self.model) {
+            self.model = self.models.last().map(|m| m.name.clone()).unwrap_or_default();
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.phase != Phase::Idle
+    }
+
+    /// 输入框里的路径是不是已经等于当前工作目录
+    fn root_applied(&self) -> bool {
+        let draft = self.root_draft.trim();
+        !draft.is_empty() && PathBuf::from(draft) == self.root
+    }
+
+    /// 把输入框里的路径变成真正的工作目录：换 root、回写输入框、重扫数据集和模型列表。
+    /// 目录必须已经存在 —— 打错一个字母就新建一个空目录去训，比报错难查得多
+    fn apply_root(&mut self) {
+        let draft = self.root_draft.trim().to_string();
+        let p = PathBuf::from(&draft);
+        if draft.is_empty() || !p.is_dir() {
+            self.line(Level::Err, &format!("工作目录无效或不存在：{draft}"));
+            self.root_draft = self.root.display().to_string();
+            return;
+        }
+        self.root = p;
+        self.root_draft = self.root.display().to_string();
+        self.refresh_list();
+        self.line(Level::Ok, &format!("工作目录切到：{}", self.root.display()));
+        if self.datasets.is_empty() {
+            self.line(Level::Warn, "这个目录的 data/ 下还没有数据集，先导入一份 .txt / .md");
+        }
+    }
+
+    fn drain(&mut self) {
+        // 先取出来再处理：self.rx.try_iter() 会在循环里借住 self
+        let mut msgs = Vec::new();
+        while let Ok(m) = self.rx.try_recv() {
+            msgs.push(m);
+        }
+        for msg in msgs {
+            match msg {
+                Msg::Line(level, s) => self.line(level, &s),
+                Msg::Prog(i, t, l) => {
+                    self.progress = (i, t);
+                    self.prog_loss = l;
+                }
+                Msg::Curve(v) => self.curve = v,
+                Msg::Result(t) => self.result = t,
+                Msg::Finished { ok, what, focus } => {
+                    self.phase = Phase::Idle;
+                    self.refresh_list();
+                    if let Some(f) = focus {
+                        self.model = f;
+                    }
+                    self.line(
+                        if ok { Level::Ok } else { Level::Err },
+                        &format!("{}完成：{}", what, if ok { "✅" } else { "❌" }),
+                    );
+                }
+            }
+        }
+    }
+
+    fn train_opts(&self) -> jobs::TrainOpts {
+        let mut o = jobs::TrainOpts::default();
+        o.data_root = self.root.clone();
+        o.dataset = self.dataset.clone();
+        o.out_dir = self.root.join(format!("out-rustgpt-{}", self.dataset));
+        o.batch_size = self.batch_size;
+        o.gradient_accumulation_steps = self.grad_accum;
+        o.block_size = self.block_size;
+        o.n_layer = self.n_layer;
+        o.n_head = self.n_head;
+        o.n_embd = self.n_embd;
+        o.dropout = self.dropout;
+        o.bias = self.bias;
+        o.learning_rate = self.learning_rate;
+        o.max_iters = self.max_iters;
+        o.eval_interval = self.eval_interval;
+        o.log_interval = self.log_interval;
+        o.resume = self.resume;
+        o.seed = self.seed.trim().parse().unwrap_or(1337);
+        o.lr = LrConfig {
+            learning_rate: self.learning_rate,
+            warmup_iters: (self.max_iters / 20).max(1),
+            lr_decay_iters: self.max_iters,
+            min_lr: self.learning_rate / 10.0,
+            decay_lr: true,
+        };
+        o
+    }
+
+    /* ---------------- 三个动作 ---------------- */
+
+    fn start_train(&mut self) {
+        if self.dataset.is_empty() {
+            self.line(Level::Err, "还没有数据集，请先导入文本建词表");
+            return;
+        }
+        let opts = self.train_opts();
+        let out_name = opts.out_dir.file_name().map(|s| s.to_string_lossy().to_string());
+        let tx = self.tx.clone();
+        self.phase = Phase::Training;
+        self.progress = (0, opts.max_iters);
+        self.curve.clear();
+        self.line(Level::Ok, &format!("开始训练：{} → {}", opts.dataset, opts.out_dir.display()));
+        std::thread::spawn(move || match jobs::train(&opts, &mut reporter(tx.clone())) {
+            Ok(o) => {
+                let _ = tx.send(Msg::Curve(o.curve));
+                let _ = tx.send(Msg::Line(
+                    Level::Ok,
+                    format!("共 {} iters，最好 val loss {:.4}", o.iters, o.best_val_loss),
+                ));
+                if !o.sample.trim().is_empty() {
+                    let _ = tx.send(Msg::Result(o.sample));
+                    let _ = tx.send(Msg::Line(
+                        Level::Muted,
+                        "训练末尾的采样预览已放到右侧「生成结果」".into(),
+                    ));
+                }
+                let _ = tx.send(Msg::Finished {
+                    ok: true,
+                    what: "训练".into(),
+                    focus: out_name,
+                });
+            }
+            Err(e) => fail(tx, "训练", e),
+        });
+    }
+
+    fn start_sample(&mut self) {
+        if self.model.is_empty() {
+            self.line(Level::Err, "还没有训练好的模型，请先训练");
+            return;
+        }
+        let mut o = jobs::SampleOpts::default();
+        o.data_root = self.root.clone();
+        o.out_dir = self.root.join(&self.model);
+        o.prompt = self.prompt.clone();
+        o.num_samples = self.num_samples;
+        o.max_new_tokens = self.max_new_tokens;
+        o.temperature = self.temperature;
+        o.top_k = self.top_k;
+        o.seed = self.sample_seed.trim().parse().ok();
+        let tx = self.tx.clone();
+        self.phase = Phase::Sampling;
+        self.result.clear();
+        std::thread::spawn(move || match jobs::sample(&o, &mut reporter(tx.clone())) {
+            Ok(text) => {
+                let _ = tx.send(Msg::Result(text));
+                let _ = tx.send(Msg::Finished { ok: true, what: "生成".into(), focus: None });
+            }
+            Err(e) => fail(tx, "生成", e),
+        });
+    }
+
+    fn start_prepare(&mut self) {
+        let dataset = if self.dataset.trim().is_empty() {
+            "custom".to_string()
+        } else {
+            self.dataset.clone()
+        };
+        let mut path = self.import_path.trim().to_string();
+        let pasted = self.paste_text.clone();
+        // 没给新文件、也没粘贴文字：如果选中的数据集目录里有上次建词表存下的 input.txt，
+        // 就直接用它重建（webGPT 的数据集目录里也是这么一份，两边互拷都能接着用）
+        if path.is_empty() && pasted.trim().is_empty() {
+            let fallback = crate::data::data_dir(&self.root, &dataset).join("input.txt");
+            if fallback.is_file() {
+                path = fallback.display().to_string();
+                self.line(Level::Muted, &format!("没选新文件，用 {} 重建词表", fallback.display()));
+            }
+        }
+        let (root, pasted) = (self.root.clone(), pasted);
+        let tx = self.tx.clone();
+        self.phase = Phase::Preparing;
+        std::thread::spawn(move || {
+            let txc = tx.clone();
+            let mut emit = move |s: &str| {
+                let _ = txc.send(Msg::Line(Level::Info, s.to_string()));
+            };
+            let r: Result<usize> = (|| {
+                if !path.is_empty() {
+                    jobs::prepare_from_file(&root, &dataset, &PathBuf::from(&path), &mut emit)
+                } else if !pasted.trim().is_empty() {
+                    if let Some(why) = jobs::garbled_reason(&pasted) {
+                        anyhow::bail!("内容看起来是乱码：{}", why);
+                    }
+                    let dir = crate::data::data_dir(&root, &dataset);
+                    let v = crate::data::prepare(&dir, &pasted, 0.1)?;
+                    emit("用粘贴的文本建词表");
+                    jobs::report_prepared(&dir, &pasted, &v, None, &mut emit)?;
+                    Ok(v.size())
+                } else {
+                    anyhow::bail!(
+                        "请先点「浏览…」选一个文本文件，或把文字粘贴到输入框里；\
+                         要重建旧数据集就先在下拉框选中它（用目录里存的 input.txt）"
+                    )
+                }
+            })();
+            match r {
+                Ok(n) => {
+                    let _ = tx.send(Msg::Line(Level::Ok, format!("词表建立完成：{} 个字符", n)));
+                    let _ = tx.send(Msg::Finished { ok: true, what: "建词表".into(), focus: None });
+                }
+                Err(e) => fail(tx, "建词表", e),
+            }
+        });
+    }
+
+    fn start_gradcheck(&mut self) {
+        let tx = self.tx.clone();
+        self.phase = Phase::Checking;
+        std::thread::spawn(move || {
+            let txc = tx.clone();
+            let mut emit = move |s: &str| {
+                let _ = txc.send(Msg::Line(Level::Info, s.to_string()));
+            };
+            match crate::gradcheck::run(&mut emit) {
+                Ok(ok) => {
+                    let _ = tx.send(Msg::Finished { ok, what: "梯度自检".into(), focus: None });
+                }
+                Err(e) => fail(tx, "梯度自检", e),
+            }
+        });
+    }
+}
+
+fn fail(tx: Sender<Msg>, what: &str, e: anyhow::Error) {
+    // anyhow 的多层上下文用 \n 串起来，逐行显示更好读
+    let _ = tx.send(Msg::Line(Level::Err, format!("{}失败：{}", what, e)));
+    let _ = tx.send(Msg::Finished { ok: false, what: what.into(), focus: None });
+}
+
+impl eframe::App for App {
+    /// eframe 0.38 把原来 update() 干的两件事拆开了：
+    /// logic() 只做「每帧逻辑」（收后台消息、催重绘），ui() 才允许画界面
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain();
+        // 后台线程随时可能有新日志，主动定时重绘（不靠鼠标移动触发）
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // 兜底：万一 eframe 又按系统主题把当前那套 style 换掉了，立刻贴回来。
+        // apply_look 里 Light/Dark 两套都写过，所以正常情况下这个判断永远为假
+        if ui.ctx().global_style().visuals.panel_fill != BG {
+            apply_look(ui.ctx());
+        }
+        // egui 0.38 把 SidePanel / TopBottomPanel 合并成了 Panel::left/right/top，
+        // 每块面板自己带 frame，内边距统一 14/12，卡片之间靠 item_spacing 撑开
+        egui::Panel::top("head")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("RustGPT").size(19.0).strong().color(TEXT));
+                    ui.label(RichText::new("训练控制台").size(13.0).color(MUTED));
+                    ui.add_space(12.0);
+                    status_pill(ui, self.phase, self.progress, self.prog_loss);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost(ui, "刷新").clicked() {
+                            self.refresh_list();
+                        }
+                        ui.add_space(4.0);
+                        if ghost(ui, "梯度自检").clicked() {
+                            self.start_gradcheck();
+                        }
+                    });
+                });
+            });
+
+        egui::Panel::left("side")
+            .resizable(true)
+            .default_size(360.0)
+            .min_size(320.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
+            )
+            .show(ui, |ui| {
+                let mut scroll = ScrollArea::vertical().auto_shrink([false; 2]);
+                if self.pin_side_top > 0 {
+                    self.pin_side_top -= 1;
+                    scroll = scroll.scroll_offset(Vec2::ZERO);
+                }
+                scroll.show(ui, |ui| {
+                    card(ui, "0", "工作目录", |ui| self.ui_root(ui));
+                    card(ui, "1", "数据集", |ui| self.ui_dataset(ui));
+                    card(ui, "2", "训练", |ui| self.ui_train(ui));
+                    card(ui, "3", "生成文本", |ui| self.ui_sample(ui));
+                });
+            });
+
+        egui::Panel::right("result")
+            .resizable(true)
+            .default_size(430.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
+            )
+            .show(ui, |ui| self.ui_result(ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
+            )
+            .show(ui, |ui| self.ui_log(ui));
+    }
+}
+
+/* -------------------------------------------------------------------- */
+/* 三个面板                                                              */
+/* -------------------------------------------------------------------- */
+
+impl App {
+    /// 工作目录：数据集和模型产物都在这里找。默认是本项目的目录，可以在这里改到别处，
+    /// 但两个项目不该共用一份 data/ —— 谁写的词表、谁的 ckpt 覆盖谁，事后根本查不清
+    fn ui_root(&mut self, ui: &mut egui::Ui) {
+        ui.add(
+            egui::TextEdit::singleline(&mut self.root_draft)
+                .desired_width(ui.available_width())
+                .frame(field_frame()),
+        );
+        // 跑着任务的时候不给切：下一个动作会悄悄写到别的目录去
+        let can_apply = !self.busy() && !self.root_applied();
+        ui.horizontal(|ui| {
+            if ghost(ui, "浏览…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_directory(&self.root).pick_folder() {
+                    self.root_draft = p.display().to_string();
+                    self.apply_root();
+                }
+            }
+            if ui
+                .add_enabled(can_apply, egui::Button::new(RichText::new("应用").color(ACCENT)))
+                .clicked()
+            {
+                self.apply_root();
+            }
+            if self.busy() {
+                ui.label(RichText::new("任务跑完再切").color(MUTED).size(13.0));
+            } else if !self.root_applied() {
+                ui.label(RichText::new("改了路径，未应用").color(WARN).size(13.0));
+            }
+        });
+        ui.label(RichText::new("数据集：<目录>\\data\\<名字>\\").color(MUTED).size(13.0));
+        ui.label(RichText::new("模型：<目录>\\out-rustgpt-<名字>\\").color(MUTED).size(13.0));
+    }
+
+    fn ui_dataset(&mut self, ui: &mut egui::Ui) {
+        let names: Vec<String> = self.datasets.iter().map(|d| d.name.clone()).collect();
+        let selected =
+            if self.dataset.is_empty() { "（还没有数据集）".to_string() } else { self.dataset.clone() };
+        // 下拉框铺满卡片宽：原来固定 280，面板一窄就截断成 shakespeare_ch…
+        egui::ComboBox::from_id_salt("dataset")
+            .width(ui.available_width())
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for n in names {
+                    ui.selectable_value(&mut self.dataset, n.clone(), &n);
+                }
+            });
+        if let Some(d) = self.datasets.iter().find(|d| d.name == self.dataset) {
+            ui.label(
+                RichText::new(format!(
+                    "{} tokens / 词表 {} / {}",
+                    jobs::fmt(d.chars),
+                    d.vocab,
+                    if d.has_bins { "已就绪" } else { "缺 train.bin，请重新建词表" }
+                ))
+                .color(if d.has_bins { MUTED } else { WARN })
+                .size(13.0),
+            );
+        }
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.import_path)
+                .hint_text("文本文件路径（.txt / .md）")
+                .desired_width(ui.available_width())
+                .frame(field_frame()),
+        );
+        ui.horizontal(|ui| {
+            if ghost(ui, "浏览…").clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("文本", &["txt", "md", "text"])
+                    .pick_file()
+                {
+                    self.import_path = p.display().to_string();
+                }
+            }
+            // 数据集名不再另起一行标签：占位文字说清楚是「新建时用」的
+            ui.label(RichText::new("数据集名").color(MUTED).size(13.5));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.dataset)
+                    .desired_width(ui.available_width())
+                    .frame(field_frame()),
+            );
+        });
+        ui.add(
+            egui::TextEdit::multiline(&mut self.paste_text)
+                .hint_text("也可以把一段文字粘贴到这里，然后点下面的按钮")
+                .desired_rows(4)
+                .desired_width(ui.available_width())
+                .frame(field_frame()),
+        );
+        if primary(ui, "建词表", !self.busy()).clicked() {
+            self.start_prepare();
+        }
+    }
+
+    fn ui_train(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("train_grid")
+            .num_columns(2)
+            .spacing(Vec2::new(12.0, 8.0))
+            .show(ui, |ui| {
+                num_row(ui, "batch_size", &mut self.batch_size, 1..=64, &mut self.num_drafts);
+                num_row(ui, "grad_accum", &mut self.grad_accum, 1..=16, &mut self.num_drafts);
+                num_row(ui, "block_size", &mut self.block_size, 16..=1024, &mut self.num_drafts);
+                num_row(ui, "n_layer", &mut self.n_layer, 1..=12, &mut self.num_drafts);
+                num_row(ui, "n_head", &mut self.n_head, 1..=12, &mut self.num_drafts);
+                num_row(ui, "n_embd", &mut self.n_embd, 16..=1024, &mut self.num_drafts);
+                num_row(ui, "max_iters", &mut self.max_iters, 1..=200000, &mut self.num_drafts);
+                num_row(ui, "eval_interval", &mut self.eval_interval, 1..=20000, &mut self.num_drafts);
+                ui.label(RichText::new("learning_rate").color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut self.learning_rate)
+                        .speed(0.0001)
+                        .max_decimals(6)
+                        .min_size(Vec2::new(110.0, 28.0)),
+                );
+                ui.end_row();
+                ui.label(RichText::new("dropout").color(MUTED));
+                ui.add(egui::Slider::new(&mut self.dropout, 0.0..=0.8));
+                ui.end_row();
+            });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.bias, "bias");
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.resume, "续训");
+            ui.add_space(8.0);
+            ui.label(RichText::new("seed").color(MUTED).size(13.5));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.seed)
+                    .desired_width(72.0)
+                    .frame(field_frame()),
+            );
+        });
+        ui.label(RichText::new("输出到 out-rustgpt-<数据集名>\\").color(MUTED).size(13.0));
+        if primary(ui, if self.resume { "继续训练" } else { "开始训练" }, !self.busy()).clicked() {
+            self.start_train();
+        }
+    }
+
+    fn ui_sample(&mut self, ui: &mut egui::Ui) {
+        let names: Vec<String> = self.models.iter().map(|m| m.name.clone()).collect();
+        let selected =
+            if self.model.is_empty() { "（还没有模型）".to_string() } else { self.model.clone() };
+        egui::ComboBox::from_id_salt("model")
+            .width(ui.available_width())
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for n in names {
+                    ui.selectable_value(&mut self.model, n.clone(), &n);
+                }
+            });
+        if let Some(m) = self.models.iter().find(|m| m.name == self.model) {
+            ui.label(
+                RichText::new(format!(
+                    "iter {} / val loss {:.3} / 词表来自 {} / {}",
+                    m.iter_num,
+                    m.best_val_loss,
+                    if m.dataset.is_empty() { "?" } else { &m.dataset },
+                    jobs::human_size(m.size)
+                ))
+                .color(MUTED)
+                .size(13.0),
+            );
+        }
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.prompt)
+                .hint_text("开头文字（留空 = 从换行开始）")
+                .desired_width(ui.available_width())
+                .frame(field_frame()),
+        );
+        egui::Grid::new("sample_grid")
+            .num_columns(2)
+            .spacing(Vec2::new(12.0, 8.0))
+            .show(ui, |ui| {
+                num_row(ui, "num_samples", &mut self.num_samples, 1..=20, &mut self.num_drafts);
+                num_row(ui, "max_new_tokens", &mut self.max_new_tokens, 8..=2000, &mut self.num_drafts);
+                ui.label(RichText::new("temperature").color(MUTED));
+                ui.add(egui::Slider::new(&mut self.temperature, 0.1..=2.0));
+                ui.end_row();
+                num_row(ui, "top_k", &mut self.top_k, 1..=5000, &mut self.num_drafts);
+                ui.label(RichText::new("seed（空=随机）").color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.sample_seed)
+                        .desired_width(90.0)
+                        .frame(field_frame()),
+                );
+                ui.end_row();
+            });
+        if primary(ui, "生成文本", !self.busy()).clicked() {
+            self.start_sample();
+        }
+    }
+
+    fn ui_log(&mut self, ui: &mut egui::Ui) {
+        // loss 曲线放最上面：训练时抬头就是走势，不用把几千行日志滚到底再找
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(egui::CornerRadius::same(R_CARD))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("loss 曲线").size(15.0).strong().color(TEXT));
+                ui.add_space(8.0);
+                if self.curve.len() < 2 {
+                    ui.label(RichText::new("跑起来之后这里画 loss 走势。").color(MUTED).size(13.0));
+                } else {
+                    draw_curve(ui, &self.curve);
+                }
+            });
+        ui.add_space(12.0);
+
+        let lines = std::mem::take(&mut self.log);
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(egui::CornerRadius::same(R_CARD))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("运行日志").size(15.0).strong().color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{} 行", lines.len())).color(MUTED).size(13.0));
+                    });
+                });
+                ui.add_space(8.0);
+                let skip = lines.len().saturating_sub(LOG_VIEW);
+                ScrollArea::vertical().auto_shrink([false; 2]).stick_to_bottom(true).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if skip > 0 {
+                        ui.label(
+                            RichText::new(format!("（上面 {} 行没画，只留最近 {} 行）", skip, LOG_VIEW))
+                                .color(MUTED)
+                                .size(12.5),
+                        );
+                    }
+                    for (i, (level, text)) in lines[skip..].iter().enumerate() {
+                        log_row(ui, *level, text, i % 2 == 1);
+                    }
+                });
+            });
+        self.log = lines;
+    }
+
+    fn ui_result(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(egui::CornerRadius::same(R_CARD))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("生成结果").size(15.0).strong().color(TEXT));
+                ui.add_space(8.0);
+                if self.result.is_empty() {
+                    ui.label(
+                        RichText::new("点左边的「生成文本」，结果会显示在这里（日志里也有）。")
+                            .color(MUTED)
+                            .size(13.0),
+                    );
+                } else {
+                    ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        // 一段一段贴，段与段之间留 item_spacing：整块糊在一起就是这个原因
+                        for para in self.result.split('\n') {
+                            if para.trim().is_empty() {
+                                ui.add_space(8.0);
+                            } else {
+                                ui.label(RichText::new(para).size(14.5).color(TEXT));
+                            }
+                        }
+                    });
+                }
+            });
+    }
+}
+
+/* -------------------------------------------------------------------- */
+/* 样式与绘制                                                            */
+/* -------------------------------------------------------------------- */
+
+/// 深色 + 圆角卡片这套外观的入口
+fn apply_style(ctx: &egui::Context) {
+    apply_look(ctx);
+    apply_fonts(ctx);
+}
+
+/// 一次把颜色、圆角、间距、字号全部贴好。eframe 会在应用建好之后按系统主题重置 style，
+/// 所以这个函数可能被反复调用，必须便宜 —— 读字体那种要啃十几 MB 文件的活儿绝对不能放进来
+fn apply_look(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.window_fill = BG;
+    v.panel_fill = BG;
+    v.extreme_bg_color = FIELD;
+    v.faint_bg_color = CARD;
+    v.override_text_color = Some(TEXT);
+    v.hyperlink_color = ACCENT;
+    v.window_corner_radius = egui::CornerRadius::same(R_CARD);
+    v.menu_corner_radius = egui::CornerRadius::same(R_WIDGET);
+    // 滑轨左半段填强调色：一根纯灰沟看不出拖到哪儿了
+    v.slider_trailing_fill = true;
+    v.widgets.noninteractive.bg_fill = CARD;
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE_C);
+    // bg_fill 是「控件上的实心块」：滑块手柄、复选框的方框都从它取色。压成 FIELD 的话
+    // 手柄就成了空心框（填充和底同色，只剩描边）；提到 74 以上复选框又会看着像已勾选。
+    // 按钮/输入框真正的底色走 weak_bg_fill，那个才保持 FIELD
+    v.widgets.inactive.bg_fill = Color32::from_rgb(62, 69, 80);
+    v.widgets.inactive.weak_bg_fill = FIELD;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE_C);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(82, 92, 106);
+    v.widgets.hovered.weak_bg_fill = CARD_ALT;
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.widgets.active.bg_fill = ACCENT;
+    v.widgets.active.weak_bg_fill = ACCENT_DIM;
+    v.widgets.active.fg_stroke = Stroke::new(1.0, ON_ACCENT);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.widgets.open.weak_bg_fill = ACCENT_DIM;
+    v.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.selection.bg_fill = ACCENT_DIM;
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = egui::CornerRadius::same(R_WIDGET);
+    }
+    // egui 0.38 内部按主题存了两套 style（Light / Dark），而 set_visuals 只写「当前那套」。
+    // Windows 用的是浅色主题，eframe 起来之后会把主题切成 Light，于是写在 Dark 槽里的配色
+    // 整套失效 —— 白底配上按深底调的近白色文字，看起来就是「字全看不见」。
+    // 所以：两套都写一遍，再把主题钉成 Dark，系统主题怎么变都不影响我们。
+    ctx.set_theme(egui::Theme::Dark);
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        ctx.set_visuals_of(theme, v.clone());
+    }
+    // 间距和字号。之前左侧清一色 .small()（12.5px）加 4px 行距，按钮内边距 8x2，
+    // 所有东西都糊成一小坨 —— 正文 15、按钮 14.5、行距 8、按钮内边距 14x7 才有体量
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        s.spacing.button_padding = Vec2::new(14.0, 7.0);
+        s.spacing.menu_margin = egui::Margin::same(8);
+        s.spacing.slider_width = 170.0;
+        s.spacing.slider_rail_height = 7.0;
+        s.spacing.combo_width = 200.0;
+        s.spacing.icon_width = 17.0;
+        s.spacing.icon_width_inner = 10.0;
+        s.spacing.icon_spacing = 7.0;
+        s.spacing.extra_text_line_spacing = 3.0;
+        s.spacing.scroll.bar_width = 10.0;
+        for (style, size) in [
+            (egui::TextStyle::Small, 13.0),
+            (egui::TextStyle::Body, 15.0),
+            (egui::TextStyle::Button, 14.5),
+            (egui::TextStyle::Heading, 19.0),
+        ] {
+            s.text_styles.insert(style, egui::FontId::proportional(size));
+        }
+        // 日志、曲线数字走等宽；apply_fonts 把黑体同时挂进了两个 family，汉字不会变方块
+        s.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.5));
+    });
+}
+
+/// 挂中文字体：egui 自带字体没有汉字，必须读一个系统字体
+fn apply_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for candidate in [
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+        "C:/Windows/Fonts/STZHONGS.TTF",
+        "C:/Windows/Fonts/simsun.ttc",
+    ] {
+        if let Ok(bytes) = std::fs::read(candidate) {
+            fonts
+                .font_data
+                .insert("hei".to_owned(), std::sync::Arc::new(FontData::from_owned(bytes)));
+            for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+                let list = fonts.families.entry(fam).or_default();
+                if !list.iter().any(|n| n == "hei") {
+                    list.push("hei".to_owned());
+                }
+            }
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// 左侧一个分组做成一张卡片：铺满面板宽、12px 圆角、内边距 14，
+/// 标题行是「序号小块 + 标题」，比原来光秃秃一行彩色字更像分块
+fn card(ui: &mut egui::Ui, badge: &str, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(CARD)
+        .corner_radius(egui::CornerRadius::same(R_CARD))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                egui::Frame::new()
+                    .fill(ACCENT_DIM)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(badge).size(13.0).strong().color(ACCENT));
+                    });
+                ui.label(RichText::new(title).size(16.0).strong().color(TEXT));
+            });
+            ui.add_space(14.0);
+            add(ui);
+        });
+    ui.add_space(12.0);
+}
+
+/// 输入框那口「井」：比卡片底再暗一档 + 圆角，靠明暗而不是描边把可输入区域分出来。
+/// TextEdit 的底色走的是控件 visuals，跟滑块手柄共用一个数，所以这里直接给它套 frame 说清楚
+fn field_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(FIELD)
+        .corner_radius(egui::CornerRadius::same(R_WIDGET))
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .stroke(Stroke::new(1.0, LINE_C))
+}
+
+/// 主按钮：一个卡片里只有一个，铺满宽、40 高、强调色实心、深色字
+fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let (fill, fg) = if enabled { (ACCENT, ON_ACCENT) } else { (CARD_ALT, MUTED) };
+    let width = ui.available_width();
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(text).size(15.0).strong().color(fg))
+            .fill(fill)
+            .min_size(Vec2::new(width, 40.0))
+            .stroke(Stroke::NONE),
+    )
+}
+
+/// 次要按钮：不填色、字压成次要色，跟主按钮拉开层级
+fn ghost(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).color(MUTED)))
+}
+
+/// 顶部状态做成一颗药丸：空闲时灰底，跑起来换成蓝底 + spinner + 进度 + loss
+fn status_pill(ui: &mut egui::Ui, phase: Phase, progress: (usize, usize), loss: f32) {
+    let busy = phase != Phase::Idle;
+    let name = match phase {
+        Phase::Idle => "空闲",
+        Phase::Preparing => "建词表中",
+        Phase::Training => "训练中",
+        Phase::Sampling => "生成中",
+        Phase::Checking => "自检中",
+    };
+    egui::Frame::new()
+        .fill(if busy { ACCENT_DIM } else { CARD })
+        .corner_radius(egui::CornerRadius::same(99))
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .stroke(Stroke::new(1.0, if busy { ACCENT } else { LINE_C }))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if busy {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(name).size(13.5).color(if busy { ACCENT } else { MUTED }));
+                let (i, t) = progress;
+                if busy && t > 0 {
+                    ui.label(RichText::new(format!("{i} / {t}")).monospace().size(13.5).color(TEXT));
+                    ui.add(
+                        egui::ProgressBar::new(i as f32 / t as f32)
+                            .desired_width(190.0)
+                            .desired_height(8.0)
+                            .fill(ACCENT),
+                    );
+                }
+                if loss > 0.0 {
+                    ui.label(
+                        RichText::new(format!("loss {loss:.4}")).monospace().size(13.5).color(ACCENT),
+                    );
+                }
+            });
+        });
+}
+
+/// 参数行：Grid 里「标签一格 + 控件一格」，输入框统一 110 宽，
+/// 一列下来是齐的，不再像原来那样长短参差。
+/// 用文本框不用 DragValue：后者没有占位提示（0.38 连 hint_text 都没有），
+/// 而参数范围得让用户看得见。占位文字不包 RichText 写死颜色 —— 占位色交给
+/// egui 的 placeholder 样式，双主题下都对
+fn num_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    v: &mut usize,
+    range: std::ops::RangeInclusive<usize>,
+    drafts: &mut HashMap<String, String>,
+) {
+    ui.label(RichText::new(label).color(MUTED));
+    let draft = drafts.entry(label.to_string()).or_insert_with(|| v.to_string());
+    let resp = ui.add(
+        egui::TextEdit::singleline(draft)
+            .hint_text(format!("范围 {}~{}", range.start(), range.end()))
+            .desired_width(110.0)
+            .frame(field_frame()),
+    );
+    // 打字过程中能解析成数就实时回写（夹进范围，和原来 DragValue 的 .range 一个意思）；
+    // 删空或打到一半解析不了就保留旧值，失焦后把框里的字回填成参数真值
+    if let Ok(n) = draft.trim().parse::<usize>() {
+        *v = n.clamp(*range.start(), *range.end());
+    }
+    if resp.lost_focus() {
+        *draft = v.to_string();
+    }
+    ui.end_row();
+}
+
+/// `iter 570: loss …` 里的序号补齐到 4 位。日志用等宽字体，补齐之后 loss、time、lr
+/// 各列自然对齐成表 —— 原来那种一堵文字墙，一半问题是数字位数变了把后面全顶歪。
+/// 别补更宽：右边全是空格，用户嫌 iter 后面空隙太长（补到 4 位，千轮以内都是紧的）
+fn align_log_line(text: &str) -> String {
+    for key in ["iter ", "step "] {
+        if let Some(rest) = text.strip_prefix(key) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Some(tail) = rest.get(digits.len()..) {
+                    return format!("{key}{digits:>4}{tail}");
+                }
+            }
+        }
+    }
+    text.to_owned()
+}
+
+/// 一行日志。等宽 13.5、行高留到字号 + 5，隔行垫一条更亮的底给眼睛一个落脚点；
+/// iter 行压成次要色（它是噪音），step / 评估行提亮加粗（那才是结论）
+fn log_row(ui: &mut egui::Ui, level: Level, text: &str, striped: bool) {
+    let is_step = text.starts_with("step ");
+    let color = if is_step { ACCENT } else { level.color() };
+    let line = align_log_line(text);
+    let mut rt = RichText::new(line).monospace().size(13.5).color(color);
+    if is_step {
+        rt = rt.strong();
+    }
+    let h = ui.text_style_height(&egui::TextStyle::Monospace) + 5.0;
+    // 用 top_down(LEFT) 的子 ui 而不是 ui.put：put 是 centered_and_justified，
+    // 日志会被摆成一行行居中的样子。先垫底色再放文字，文字才压在上面
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), h),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            if striped {
+                ui.painter().rect_filled(
+                    ui.max_rect().expand2(Vec2::new(8.0, 1.0)),
+                    egui::CornerRadius::same(5),
+                    CARD_ALT,
+                );
+            }
+            // 定宽一行，超出的截断成 …，鼠标停上去看全文：日志最怕折行，一折就对不齐
+            ui.add(egui::Label::new(rt).truncate().show_tooltip_when_elided(true));
+        },
+    );
+}
+
+/// loss 曲线：不额外引绘图 crate，直接用 painter 画折线。
+/// 底是 FIELD 那口井（跟卡片拉开一档），加三条横向网格线给眼睛定位，折线 2px 才压得住
+fn draw_curve(ui: &mut egui::Ui, curve: &[f32]) {
+    if curve.len() < 2 {
+        return;
+    }
+    let w = ui.available_width();
+    let (rect, _resp) = ui.allocate_exact_size(Vec2::new(w, 132.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let min = curve.iter().cloned().fold(f32::INFINITY, f32::min);
+    let max = curve.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let span = (max - min).max(1e-3);
+    painter.rect_filled(rect, egui::CornerRadius::same(R_WIDGET), FIELD);
+    for i in 1..4 {
+        let y = rect.top() + rect.height() * i as f32 / 4.0;
+        painter.line_segment(
+            [egui::pos2(rect.left() + 1.0, y), egui::pos2(rect.right() - 1.0, y)],
+            Stroke::new(1.0, LINE_C),
+        );
+    }
+    let pts: Vec<egui::Pos2> = curve
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| {
+            let x = rect.left() + rect.width() * i as f32 / (curve.len() - 1) as f32;
+            let y = rect.bottom() - rect.height() * (l - min) / span;
+            egui::pos2(x, y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(2.0, ACCENT)));
+    let font = egui::FontId::monospace(12.5);
+    painter.text(rect.left_bottom() + egui::vec2(6.0, -6.0), egui::Align2::LEFT_BOTTOM, format!("{min:.2}"), font.clone(), MUTED);
+    painter.text(rect.left_top() + egui::vec2(6.0, 6.0), egui::Align2::LEFT_TOP, format!("{max:.2}"), font.clone(), MUTED);
+    painter.text(
+        rect.right_bottom() + egui::vec2(-6.0, -6.0),
+        egui::Align2::RIGHT_BOTTOM,
+        format!("{} 个点 · 当前 {:.4}", curve.len(), *curve.last().unwrap()),
+        font,
+        ACCENT,
+    );
+}
+
+fn reporter(tx: Sender<Msg>) -> Reporter {
+    let tx2 = tx.clone();
+    Reporter {
+        on_log: Box::new(move |s: &str| {
+            let level = if s.starts_with("训练结束") || s.starts_with("保存 checkpoint") || s.starts_with("最终") {
+                Level::Ok
+            } else if s.starts_with("step ") || s.starts_with("iter ") {
+                Level::Muted
+            } else {
+                Level::Info
+            };
+            let _ = tx.send(Msg::Line(level, s.to_string()));
+        }),
+        on_progress: Box::new(move |p: Progress| {
+            let _ = tx2.send(Msg::Prog(p.iter, p.total, p.loss));
+        }),
+    }
+}
+
+pub fn run() -> Result<()> {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([900.0, 620.0])
+            .with_title("RustGPT · 训练控制台"),
+        ..Default::default()
+    };
+    eframe::run_native("RustGPT", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+        .map_err(|e| anyhow::anyhow!("界面启动失败: {}", e))
+}
