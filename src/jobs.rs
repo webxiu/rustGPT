@@ -136,12 +136,18 @@ pub fn train(opts: &TrainOpts, rep: &mut Reporter) -> Result<TrainOutcome> {
         .with_context(|| format!("没有 {}. 请先在界面里建词表，或跑 cargo run -- prepare", dir.join("train.bin").display()))?;
     let val_data = data::load_bin(&dir.join("val.bin"))?;
     let vocab = data::load_meta(&dir)?;
-    if train_data.len() <= opts.block_size + 1 {
-        bail!(
-            "数据集只有 {} 个 token，比 block_size({}) 还短，先把文本加长或把 block_size 调小",
-            train_data.len(),
-            opts.block_size
-        );
+    // 取 batch 是从数据里随机切 block_size 长的窗口，train 和 val 都得比窗口长。
+    // val 只占 10%，文本稍短就必定卡在这（以前只查了 train，val 会在取 batch 时下溢 panic）
+    for (name, data) in [("train", &train_data), ("val", &val_data)] {
+        if data.len() < opts.block_size + 2 {
+            bail!(
+                "{} 只有 {} 个 token，比 block_size({}) 短的窗口切不出来：把 block_size 调到 {} 以下，或者换更长的文本重建词表",
+                name,
+                data.len(),
+                opts.block_size,
+                data.len().saturating_sub(2)
+            );
+        }
     }
     rep.log(&format!("数据集 {}：{} tokens，词表 {} 个字符", opts.dataset, fmt(train_data.len()), vocab.size()));
 

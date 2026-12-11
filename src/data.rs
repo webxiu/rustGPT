@@ -139,11 +139,15 @@ pub fn get_batch(data: &[i32], b: usize, t: usize, rng: &mut Rng) -> (Vec<i32>, 
     let n = data.len();
     let mut x = vec![0i32; b * t];
     let mut y = vec![0i32; b * t];
+    // 数据比窗口还短时 n - t - 1 会下溢成天文数字，索引当场 panic（jobs::train 开训前
+    // 已经拦过一次，这个 saturating 只是兜底）：退化成从 0 起按能切的长度切，不够的留 0
+    let span = n.saturating_sub(t + 1);
     for bb in 0..b {
         // -1 是因为 y 要取偏移 1..t+1
-        let off = rng.randint(n - t - 1);
-        x[bb * t..(bb + 1) * t].copy_from_slice(&data[off..off + t]);
-        y[bb * t..(bb + 1) * t].copy_from_slice(&data[off + 1..off + 1 + t]);
+        let off = if span == 0 { 0 } else { rng.randint(span) };
+        let take = t.min(n.saturating_sub(off + 1));
+        x[bb * t..bb * t + take].copy_from_slice(&data[off..off + take]);
+        y[bb * t..bb * t + take].copy_from_slice(&data[off + 1..off + 1 + take]);
     }
     (x, y)
 }

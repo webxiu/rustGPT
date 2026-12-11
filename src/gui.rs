@@ -82,6 +82,13 @@ enum Msg {
     Finished { ok: bool, what: String, focus: Option<String>, pick: Option<String> },
 }
 
+/// 下拉框里能删的两类东西：数据集（连带同名的 output 模型）和模型（只删 output 里的）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelKind {
+    Dataset,
+    Model,
+}
+
 pub struct App {
     /// 真正在用的工作目录：`<root>/data/<名字>/` 读词表，`<root>/output/<名字>/` 写模型。
     /// 每个项目各用各的目录，默认就是 RustGPT 自己这一层，不借用 webGPT 的
@@ -143,6 +150,13 @@ pub struct App {
     /// 训练线程是不是还活着。单独记一份，不跟 phase 混：梯度自检是旁路任务，
     /// 它跑起来不能把「训练中」这个状态和停止按钮一起清掉
     train_on: bool,
+    /// 下拉框里点了 ✕ 之后待确认的删除目标；None = 没有确认弹窗
+    del_target: Option<(DelKind, String)>,
+    /// 顶栏「参数说明」那个窗开着没有
+    help_open: bool,
+    /// 说明窗刚打开时给滚动区钉顶用几帧：内容高度要几帧才量准，
+    /// 不钉的话一打开会停在中间，看不见第一组参数
+    help_pin: u8,
 
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -193,6 +207,9 @@ impl App {
             pin_side_top: 4,
             cancel: std::sync::Arc::new(AtomicBool::new(false)),
             train_on: false,
+            del_target: None,
+            help_open: false,
+            help_pin: 0,
             tx,
             rx,
         };
@@ -233,6 +250,341 @@ impl App {
         self.models = jobs::list_models(&self.root);
         if !self.models.iter().any(|m| m.name == self.model) {
             self.model = self.models.last().map(|m| m.name.clone()).unwrap_or_default();
+        }
+    }
+
+    /// 下拉选项行尾那个 ×：推到行最右，但整体从右缘让开「滚动条 + 一条缝」——
+    /// 浮动滚动条（项目默认）画在视口右缘、hover 还压着 bar_width，贴死就被它盖住
+    fn del_mark(&mut self, ui: &mut egui::Ui, kind: DelKind, name: &str) {
+        let btn_w = 20.0;
+        let rest = ui.available_width();
+        ui.add_space((rest - scroll_reserve(ui) - btn_w).max(2.0));
+        let btn = egui::Button::new(RichText::new("×").color(ERR).size(15.0))
+            .frame(false)
+            .min_size(Vec2::new(btn_w, btn_w));
+        let resp = ui
+            .add_enabled(!self.busy(), btn)
+            .on_hover_text(match kind {
+                DelKind::Dataset => "删除数据集（data 目录 + output 里的同名模型）",
+                DelKind::Model => "删除模型（output 里的 ckpt）",
+            });
+        if resp.hovered() && !self.busy() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            self.del_target = Some((kind, name.to_string()));
+            ui.close(); // 下拉先收起来，弹窗盖上来
+        }
+    }
+
+    /// 弹层里的一行：名字（点它就选中）+ 行尾 ×。名字宽度先扣掉 × 和滚动条要让的位置，
+    /// 太长的名字截断，不会把 × 顶到滚动条底下
+    fn dd_row(&mut self, ui: &mut egui::Ui, kind: DelKind, name: &str, selected: bool) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let btn_w = 20.0;
+            let name_w = (ui.available_width() - scroll_reserve(ui) - btn_w - 4.0).max(60.0);
+            // 单独开一个定宽子区，把名字靠左摆（add_sized 会把字居中），
+            // 名字超出就截断，不会把 × 顶到滚动条底下
+            let picked = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(name_w, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(egui::Button::selectable(selected, RichText::new(name).size(14.0)))
+                            .clicked()
+                    },
+                )
+                .inner;
+            if picked {
+                match kind {
+                    DelKind::Dataset => self.dataset = name.to_string(),
+                    DelKind::Model => self.model = name.to_string(),
+                }
+                ui.close();
+            }
+            self.del_mark(ui, kind, name);
+        });
+    }
+
+    /// 真删：数据集删 `data/<名字>` 连带 `output/<名字>`（模型离开词表也生成不了）；
+    /// 模型只删 `output/<名字>`
+    fn delete_target(&mut self, kind: DelKind, name: &str) {
+        let dirs = match kind {
+            DelKind::Dataset => vec![
+                crate::data::data_dir(&self.root, name),
+                self.root.join("output").join(name),
+            ],
+            DelKind::Model => vec![self.root.join("output").join(name)],
+        };
+        let mut errs = Vec::new();
+        for dir in dirs.iter().filter(|d| d.exists()) {
+            if let Err(e) = std::fs::remove_dir_all(dir) {
+                errs.push(format!("{}：{e}", dir.display()));
+            }
+        }
+        self.refresh_list();
+        let what = match kind {
+            DelKind::Dataset => "数据集",
+            DelKind::Model => "模型",
+        };
+        if errs.is_empty() {
+            self.line(Level::Ok, &format!("已删除{}：{}", what, name));
+        }
+        for e in errs {
+            self.line(Level::Err, &format!("删除失败 — {e}"));
+        }
+    }
+
+    /// 删除确认小窗。egui 没有内置 modal，居中小窗 + 两个按钮就够
+    fn ui_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some((kind, name)) = self.del_target.clone() else {
+            return;
+        };
+        let (title, targets) = match kind {
+            DelKind::Dataset => (
+                format!("删除数据集「{}」？", name),
+                vec![
+                    format!("data\\{name}\\  →  词表、train/val、input.txt"),
+                    format!("output\\{name}\\  →  训练出的模型"),
+                ],
+            ),
+            DelKind::Model => (
+                format!("删除模型「{}」？", name),
+                vec![format!("output\\{name}\\  →  训练出的 ckpt")],
+            ),
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("删除确认")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new(&title).color(TEXT).size(15.0));
+                ui.add_space(6.0);
+                let mut body = String::from("会一并删掉：\n");
+                for t in &targets {
+                    body.push_str(t);
+                    body.push('\n');
+                }
+                ui.label(RichText::new(body.trim_end()).color(MUTED).size(13.0));
+                ui.add_space(4.0);
+                ui.label(RichText::new("删掉就找不回来了").color(ERR).size(13.0));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("删除").color(ERR))
+                                .min_size(Vec2::new(76.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("取消").color(MUTED))
+                                .min_size(Vec2::new(76.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.delete_target(kind, &name);
+            self.del_target = None;
+        } else if cancel {
+            self.del_target = None;
+        }
+    }
+
+    /// 参数说明窗：顶栏按钮开的，居中、固定尺寸，里面一个滚动区。
+    /// 每行是「参数名（中文）：默认值｜说明」，四段各一色，扫一眼就能分清
+    fn ui_help(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
+        }
+        // 0.38 里 Context::screen_rect 没了，改用 content_rect：主窗口里能画的那块
+        let scr = ctx.content_rect();
+        let w = (scr.width() * 0.60).clamp(560.0, 760.0);
+        let h = (scr.height() * 0.66).clamp(340.0, 700.0);
+        let mut open = true;
+        egui::Window::new(RichText::new("参数说明").size(16.0).strong().color(TEXT))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(w, h))
+            .frame(
+                egui::Frame::new()
+                    .fill(CARD)
+                    .corner_radius(egui::CornerRadius::same(R_CARD))
+                    .stroke(Stroke::new(1.0, LINE_C))
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("蓝字是参数名，绿字是默认/参考值；改之前先扫一眼")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+                ui.add_space(8.0);
+                let mut sa = ScrollArea::vertical().auto_shrink([false; 2]);
+                if self.help_pin > 0 {
+                    self.help_pin -= 1;
+                    sa = sa.scroll_offset(Vec2::ZERO);
+                }
+                sa.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+
+                    help_section(ui, "数据与显存");
+                    help_line(
+                        ui,
+                        "batch_size",
+                        "批大小",
+                        "默认 12",
+                        "一次喂几条样本，8~64 常用；显存不够先降它，越大梯度越稳",
+                    );
+                    help_line(
+                        ui,
+                        "grad_accum",
+                        "梯度累积",
+                        "默认 1",
+                        "攒几批梯度再更新一次，有效 batch ≈ batch_size × grad_accum",
+                    );
+                    help_line(
+                        ui,
+                        "block_size",
+                        "上下文长度",
+                        "默认 128",
+                        "一次回看的 token 数；越大上下文越长，显存和耗时也跟着涨",
+                    );
+
+                    help_section(ui, "模型结构");
+                    help_line(
+                        ui,
+                        "n_layer",
+                        "层数",
+                        "默认 4",
+                        "叠几层 Transformer；越深越强也越慢，小语料 4~6 层够用",
+                    );
+                    help_line(
+                        ui,
+                        "n_head",
+                        "注意力头数",
+                        "默认 4",
+                        "必须整除 n_embd：128 ÷ 4 头 = 每头 32 维，头多能关注不同模式",
+                    );
+                    help_line(
+                        ui,
+                        "n_embd",
+                        "隐藏维度",
+                        "默认 128",
+                        "每个 token 的向量宽度，决定模型容量；取 64 的倍数好拆头数",
+                    );
+                    help_line(
+                        ui,
+                        "dropout",
+                        "丢弃率",
+                        "默认 0.2",
+                        "训练时随机丢掉的比例；数据越少越要调大，0 表示不丢",
+                    );
+                    help_line(
+                        ui,
+                        "bias",
+                        "偏置项",
+                        "默认关",
+                        "线性层的偏置 b；GPT-2 之后一般不开，参数更少、效果基本不变",
+                    );
+
+                    help_section(ui, "训练过程");
+                    help_line(
+                        ui,
+                        "max_iters",
+                        "训练步数",
+                        "默认 2000",
+                        "看右侧 loss 走平就停；太少欠拟合，一味加只是白费时间",
+                    );
+                    help_line(
+                        ui,
+                        "eval_interval",
+                        "验证间隔",
+                        "默认 500",
+                        "每这么多步在验证集算一次 loss；调小曲线更细，但训练更慢",
+                    );
+                    help_line(
+                        ui,
+                        "log_interval",
+                        "日志间隔",
+                        "默认 10",
+                        "每这么多步往中间日志打一行；调大日志更清爽，调小更密",
+                    );
+                    help_line(
+                        ui,
+                        "learning_rate",
+                        "学习率",
+                        "默认 1e-3",
+                        "常用 3e-4 ~ 3e-3；太大 loss 上下跳飞，太小收敛极慢",
+                    );
+                    help_line(
+                        ui,
+                        "seed",
+                        "随机种子",
+                        "默认 1337",
+                        "初始化权重与打乱顺序都用它；同 seed 重跑结果基本可复现",
+                    );
+                    help_line(
+                        ui,
+                        "resume",
+                        "续训",
+                        "默认关",
+                        "从 output 里已有 ckpt 接着练，训练按钮同时变成「继续训练」",
+                    );
+
+                    help_section(ui, "生成文本");
+                    help_line(
+                        ui,
+                        "num_samples",
+                        "生成条数",
+                        "默认 2",
+                        "一次生成几段，结果并排放在右侧「生成结果」里",
+                    );
+                    help_line(
+                        ui,
+                        "max_new_tokens",
+                        "生成长度",
+                        "默认 200",
+                        "每段最多生成多少 token；设太长容易跑成碎话，设短了话没说完",
+                    );
+                    help_line(
+                        ui,
+                        "temperature",
+                        "温度",
+                        "默认 0.8",
+                        "小于 1 更稳更贴近语料，大于 1 更放飞，0 等于只取概率最高",
+                    );
+                    help_line(
+                        ui,
+                        "top_k",
+                        "采样范围",
+                        "默认 200",
+                        "每步只在概率最高的 k 个里挑；k 小更稳、k 大更多样",
+                    );
+                    help_line(
+                        ui,
+                        "seed",
+                        "生成种子",
+                        "默认空",
+                        "留空每次结果都不同，填整数可复现同一段生成",
+                    );
+                });
+            });
+        if !open {
+            self.help_open = false;
         }
     }
 
@@ -567,6 +919,14 @@ impl eframe::App for App {
                         if ghost(ui, "梯度自检").clicked() {
                             self.start_gradcheck();
                         }
+                        ui.add_space(4.0);
+                        // 「参数说明」在它左边：点一下开窗，再点收起（窗口右上角也有 ×）
+                        if ghost(ui, "参数说明").clicked() {
+                            self.help_open = !self.help_open;
+                            if self.help_open {
+                                self.help_pin = 4; // 打开的这几帧把滚动区钉回顶部
+                            }
+                        }
                     });
                 });
             });
@@ -619,6 +979,11 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(14, 12)),
             )
             .show(ui, |ui| self.ui_log(ui));
+
+        // 删除确认窗：面板都画完了再叠上去，保证在最上层
+        self.ui_delete_dialog(ui.ctx());
+        // 参数说明窗：同样叠在最上层
+        self.ui_help(ui.ctx());
     }
 }
 
@@ -684,14 +1049,13 @@ impl App {
         let selected =
             if self.dataset.is_empty() { "（还没有数据集）".to_string() } else { self.dataset.clone() };
         // 下拉框铺满卡片宽（留 16 余量，它自己带内边距，给满会冒边）
-        egui::ComboBox::from_id_salt("dataset")
-            .width(ui.available_width() - 16.0)
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                for n in names {
-                    ui.selectable_value(&mut self.dataset, n.clone(), &n);
-                }
-            });
+        let combo_w = ui.available_width() - 16.0;
+        let pick = self.dataset.clone();
+        dropdown_ui(ui, &selected, combo_w, |ui| {
+            for n in &names {
+                self.dd_row(ui, DelKind::Dataset, n, pick == *n);
+            }
+        });
         if let Some(d) = self.datasets.iter().find(|d| d.name == self.dataset) {
             ui.label(
                 RichText::new(format!(
@@ -738,13 +1102,22 @@ impl App {
                 .color(MUTED)
                 .size(13.0),
         );
-        ui.add(
-            egui::TextEdit::multiline(&mut self.paste_text)
-                .hint_text("也可以把一段文字粘贴到这里，然后点下面的按钮")
-                .desired_rows(4)
-                .desired_width(ui.available_width())
-                .frame(field_frame()),
-        );
+        // 粘贴框：起步 4 行，最多长到 8 行（当前高度的一倍）就框内滚动 ——
+        // 整段长篇粘进来时不能让它把这栏一路顶下去
+        let line_h = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::vertical()
+            .id_salt("paste_scroll")
+            .max_height(line_h * 8.0 + 32.0) // 8 行 + field_frame 上下内边距与描边
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.paste_text)
+                        .hint_text("也可以把一段文字粘贴到这里，然后点下面的按钮")
+                        .desired_rows(4)
+                        .desired_width(ui.available_width())
+                        .frame(field_frame()),
+                );
+            });
         if primary(ui, "建词表", !self.busy()).clicked() {
             self.start_prepare();
         }
@@ -792,14 +1165,13 @@ impl App {
         let names: Vec<String> = self.models.iter().map(|m| m.name.clone()).collect();
         let selected =
             if self.model.is_empty() { "（还没有模型）".to_string() } else { self.model.clone() };
-        egui::ComboBox::from_id_salt("model")
-            .width(ui.available_width() - 16.0)
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                for n in names {
-                    ui.selectable_value(&mut self.model, n.clone(), &n);
-                }
-            });
+        let combo_w = ui.available_width() - 16.0;
+        let pick = self.model.clone();
+        dropdown_ui(ui, &selected, combo_w, |ui| {
+            for n in &names {
+                self.dd_row(ui, DelKind::Model, n, pick == *n);
+            }
+        });
         if let Some(m) = self.models.iter().find(|m| m.name == self.model) {
             ui.label(
                 RichText::new(format!(
@@ -1106,6 +1478,78 @@ fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
 /// 次要按钮：不填色、字压成次要色，跟主按钮拉开层级
 fn ghost(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(text).color(MUTED)))
+}
+
+/// 说明窗里的小节标题：用琥珀色，跟下面蓝色的参数名区分开
+fn help_section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(9.0);
+    ui.label(RichText::new(title).size(12.5).strong().color(WARN));
+    ui.add_space(4.0);
+}
+
+/// 说明窗里的一条参数：`名字（中文）：默认值｜说明` 挤在一行里，放不下才自动折行。
+/// 四段各用各的颜色：参数名蓝、中文名灰、参考值绿、说明亮色 —— 扫一眼就能分清哪段是哪段
+fn help_line(ui: &mut egui::Ui, name: &str, cn: &str, val: &str, desc: &str) {
+    ui.horizontal_wrapped(|ui| {
+        // 每段自己带颜色，段与段之间不该再空出间距，否则一句话被拆成好几截
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(RichText::new(name).monospace().size(13.0).color(ACCENT));
+        ui.label(RichText::new(format!("（{cn}）：")).size(13.0).color(MUTED));
+        if !val.is_empty() {
+            ui.label(RichText::new(val).size(13.0).color(OK));
+            ui.label(RichText::new("｜").size(13.0).color(MUTED));
+        }
+        ui.label(RichText::new(desc).size(13.0).color(TEXT));
+    });
+    ui.add_space(3.0);
+}
+
+/// 下拉行右侧要让开多少：浮动滚动条（项目默认）画在视口右缘还压着 bar_width，
+/// 占位式的已经吃掉了自己的宽度 —— 两种都再留一条缝给 ×
+fn scroll_reserve(ui: &egui::Ui) -> f32 {
+    const GAP: f32 = 2.0;
+    let s = ui.spacing().scroll;
+    if s.floating {
+        s.bar_width + s.bar_inner_margin + GAP
+    } else {
+        s.bar_outer_margin + GAP
+    }
+}
+
+/// 自绘下拉：定宽按钮 + 弹层 + 自己铺的列表。
+/// 不用 ComboBox 是因为它内部的 ScrollArea 会随内容收缩，滚动条于是画在「内容右缘」
+/// 而不是弹层右缘，右边总留一条空白；这里把视口宽钉死，滚动条就贴着弹层最右
+fn dropdown_ui(
+    ui: &mut egui::Ui,
+    selected: &str,
+    combo_w: f32,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> Option<egui::InnerResponse<()>> {
+    // 外观照着 ComboBox 的按钮来：定宽、左字右三角
+    let btn = egui::Button::new(RichText::new(selected).size(15.0))
+        .shortcut_text(RichText::new("▾").size(11.0))
+        .min_size(Vec2::new(combo_w, 30.0));
+    let resp = ui.add(btn);
+    // 弹层内边距比默认的 menu_margin 小：右边只留 4，滚动条才能靠到弹层边上
+    let frame = egui::Frame::popup(ui.style()).inner_margin(egui::Margin {
+        left: 6,
+        right: 4,
+        top: 6,
+        bottom: 6,
+    });
+    egui::Popup::menu(&resp)
+        .width(combo_w)
+        .frame(frame)
+        .show(|ui| {
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                // 视口宽不跟着内容缩：滚动条才会一直贴在弹层右缘
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    contents(ui)
+                });
+        })
 }
 
 /// 顶部状态做成一颗药丸：空闲时灰底，跑起来换成蓝底 + spinner + 进度 + loss
