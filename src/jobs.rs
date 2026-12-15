@@ -654,6 +654,80 @@ pub fn auto_dataset_name(base: &str, raw: &[u8]) -> String {
     format!("{}__{}", sanitize_base(base), &crate::hash::sha256_hex(raw)[..10])
 }
 
+/// 粘贴文本建的数据集目录名：`文本_<内容 sha256 前 6 位>_<导入时间>`。
+/// 时间用本地时间 `YYYY-MM-DD HH_MM_SS` —— 冒号在 Windows 目录名里非法，时分秒用 `_` 分隔。
+/// 已有老目录保持原样不动，只有新导入的才按这个格式取名
+pub fn pasted_dataset_name(raw: &[u8]) -> String {
+    format!("文本_{}_{}", &crate::hash::sha256_hex(raw)[..6], local_timestamp())
+}
+
+/// 本地时间 `YYYY-MM-DD HH_MM_SS`。没引时间库：Windows 直接调 kernel32 的 GetLocalTime
+#[cfg(windows)]
+fn local_timestamp() -> String {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        ms: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(t: *mut SystemTime);
+    }
+    let mut t = SystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        ms: 0,
+    };
+    unsafe { GetLocalTime(&mut t) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}_{:02}_{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// 非 Windows 没 GetLocalTime，退回 UTC（本项目实际只在 Windows 上跑）
+#[cfg(not(windows))]
+fn local_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rem) = (secs / 86400, secs % 86400);
+    // days -> (y, m, d)，Howard Hinnant 的 civil_from_days
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}_{:02}_{:02}",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
 /// 文件名 -> 目录名前缀：去扩展名、路径分隔符 / 空白 / 非法字符换成 `-`、
 /// 掐掉首尾的 `-.`、最长 28 字符（webGPT server.js 的 sanitizeFileBase 同款）
 fn file_base(src: &Path) -> String {

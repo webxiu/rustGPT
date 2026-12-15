@@ -79,7 +79,12 @@ enum Msg {
     Curve(Vec<f32>),
     Result(String),
     /// focus：完成后「模型」下拉框选中它；pick：完成后「数据集」下拉框选中它
-    Finished { ok: bool, what: String, focus: Option<String>, pick: Option<String> },
+    Finished {
+        ok: bool,
+        what: String,
+        focus: Option<String>,
+        pick: Option<String>,
+    },
 }
 
 /// 下拉框里能删的两类东西：数据集（连带同名的 output 模型）和模型（只删 output 里的）
@@ -89,19 +94,10 @@ enum DelKind {
     Model,
 }
 
-pub struct App {
-    /// 真正在用的工作目录：`<root>/data/<名字>/` 读词表，`<root>/output/<名字>/` 写模型。
-    /// 每个项目各用各的目录，默认就是 RustGPT 自己这一层，不借用 webGPT 的
-    root: PathBuf,
-    /// 界面上「工作目录」输入框里的内容。和 root 分开存：按了「应用」才真的切目录，
-    /// 否则边打字边重扫 data/ 列表会一直闪
-    root_draft: String,
-    phase: Phase,
-    datasets: Vec<DatasetInfo>,
-    dataset: String,
-    models: Vec<ModelInfo>,
-    model: String,
-
+/// 训练 / 生成参数。默认值只写在 `Default` 这一处：
+/// App::new 初始化拿 `Params::default()`，顶栏「重置参数」也是赋回 `Params::default()`，
+/// 以后加参数或改默认值都只改这里
+struct Params {
     // 训练参数
     batch_size: usize,
     grad_accum: usize,
@@ -117,13 +113,55 @@ pub struct App {
     log_interval: usize,
     resume: bool,
     seed: String,
-
     // 生成参数
     num_samples: usize,
     max_new_tokens: usize,
     temperature: f32,
     top_k: usize,
     sample_seed: String,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            batch_size: 12,
+            grad_accum: 1,
+            block_size: 128,
+            n_layer: 4,
+            n_head: 4,
+            n_embd: 128,
+            dropout: 0.2,
+            bias: false,
+            learning_rate: 1e-3,
+            max_iters: 2000,
+            eval_interval: 500,
+            log_interval: 10,
+            resume: false,
+            seed: "1337".into(),
+            num_samples: 2,
+            max_new_tokens: 200,
+            temperature: 0.8,
+            top_k: 200,
+            sample_seed: String::new(),
+        }
+    }
+}
+
+pub struct App {
+    /// 真正在用的工作目录：`<root>/data/<名字>/` 读词表，`<root>/output/<名字>/` 写模型。
+    /// 每个项目各用各的目录，默认就是 RustGPT 自己这一层，不借用 webGPT 的
+    root: PathBuf,
+    /// 界面上「工作目录」输入框里的内容。和 root 分开存：按了「应用」才真的切目录，
+    /// 否则边打字边重扫 data/ 列表会一直闪
+    root_draft: String,
+    phase: Phase,
+    datasets: Vec<DatasetInfo>,
+    dataset: String,
+    models: Vec<ModelInfo>,
+    model: String,
+
+    /// 训练 / 生成参数，默认值见 `Params::default`
+    params: Params,
     prompt: String,
 
     // 导入文本
@@ -176,25 +214,7 @@ impl App {
             dataset: String::new(),
             models: vec![],
             model: String::new(),
-            batch_size: 12,
-            grad_accum: 1,
-            block_size: 128,
-            n_layer: 4,
-            n_head: 4,
-            n_embd: 128,
-            dropout: 0.2,
-            bias: false,
-            learning_rate: 1e-3,
-            max_iters: 2000,
-            eval_interval: 500,
-            log_interval: 10,
-            resume: false,
-            seed: "1337".into(),
-            num_samples: 2,
-            max_new_tokens: 200,
-            temperature: 0.8,
-            top_k: 200,
-            sample_seed: String::new(),
+            params: Params::default(),
             prompt: String::new(),
             import_path: String::new(),
             paste_text: String::new(),
@@ -216,9 +236,15 @@ impl App {
         app.refresh_list();
         app.line(Level::Muted, &format!("工作目录：{}", app.root.display()));
         app.line(Level::Muted, "每个项目各用各的目录，不往 webGPT 里写");
-        app.line(Level::Muted, "ckpt 格式和网页版相同，两边的 output/<数据集> 目录可以直接拷来拷去");
+        app.line(
+            Level::Muted,
+            "ckpt 格式和网页版相同，两边的 output/<数据集> 目录可以直接拷来拷去",
+        );
         if app.datasets.is_empty() {
-            app.line(Level::Warn, "这个目录的 data/ 下还没有数据集，请先导入一份 .txt / .md");
+            app.line(
+                Level::Warn,
+                "这个目录的 data/ 下还没有数据集，请先导入一份 .txt / .md",
+            );
         }
         app
     }
@@ -229,7 +255,8 @@ impl App {
         if self.log.len() >= MAX_LOG_LINES {
             let drop = self.log.len() - MAX_LOG_LINES + 1;
             self.log.drain(..drop);
-            self.log.insert(0, (Level::Muted, format!("…（前面 {} 行已截断）", drop)));
+            self.log
+                .insert(0, (Level::Muted, format!("…（前面 {} 行已截断）", drop)));
         }
         for sub in s.lines() {
             self.log.push((level, sub.to_string()));
@@ -249,7 +276,11 @@ impl App {
         }
         self.models = jobs::list_models(&self.root);
         if !self.models.iter().any(|m| m.name == self.model) {
-            self.model = self.models.last().map(|m| m.name.clone()).unwrap_or_default();
+            self.model = self
+                .models
+                .last()
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
         }
     }
 
@@ -262,12 +293,10 @@ impl App {
         let btn = egui::Button::new(RichText::new("×").color(ERR).size(15.0))
             .frame(false)
             .min_size(Vec2::new(btn_w, btn_w));
-        let resp = ui
-            .add_enabled(!self.busy(), btn)
-            .on_hover_text(match kind {
-                DelKind::Dataset => "删除数据集（data 目录 + output 里的同名模型）",
-                DelKind::Model => "删除模型（output 里的 ckpt）",
-            });
+        let resp = ui.add_enabled(!self.busy(), btn).on_hover_text(match kind {
+            DelKind::Dataset => "删除数据集（data 目录 + output 里的同名模型）",
+            DelKind::Model => "删除模型（output 里的 ckpt）",
+        });
         if resp.hovered() && !self.busy() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -291,8 +320,11 @@ impl App {
                     Vec2::new(name_w, 22.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.add(egui::Button::selectable(selected, RichText::new(name).size(14.0)))
-                            .clicked()
+                        ui.add(egui::Button::selectable(
+                            selected,
+                            RichText::new(name).size(14.0),
+                        ))
+                        .clicked()
                     },
                 )
                 .inner;
@@ -400,6 +432,15 @@ impl App {
         } else if cancel {
             self.del_target = None;
         }
+    }
+
+    /// 顶栏「重置参数」：直接赋回 `Params::default()`，默认值的定义只在那一处。
+    /// 目录、数据集、粘贴内容、提示词这些不是参数，不动
+    fn reset_params(&mut self) {
+        self.params = Params::default();
+        // 数字框的草稿缓存也要清掉，否则输入框里还显示重置前敲的字
+        self.num_drafts.clear();
+        self.line(Level::Muted, "参数已重置为默认值");
     }
 
     /// 参数说明窗：顶栏按钮开的，居中、固定尺寸，里面一个滚动区。
@@ -613,7 +654,10 @@ impl App {
         self.refresh_list();
         self.line(Level::Ok, &format!("工作目录切到：{}", self.root.display()));
         if self.datasets.is_empty() {
-            self.line(Level::Warn, "这个目录的 data/ 下还没有数据集，先导入一份 .txt / .md");
+            self.line(
+                Level::Warn,
+                "这个目录的 data/ 下还没有数据集，先导入一份 .txt / .md",
+            );
         }
     }
 
@@ -632,7 +676,12 @@ impl App {
                 }
                 Msg::Curve(v) => self.curve = v,
                 Msg::Result(t) => self.result = t,
-                Msg::Finished { ok, what, focus, pick } => {
+                Msg::Finished {
+                    ok,
+                    what,
+                    focus,
+                    pick,
+                } => {
                     // 梯度自检是旁路任务：训练在跑时它结束，不能把 phase 清成 Idle，
                     // 否则停止按钮变灰、进度条消失，而训练其实还跑着
                     let check = what.starts_with("梯度自检");
@@ -668,25 +717,25 @@ impl App {
         o.out_dir = self.root.join("output").join(&self.dataset);
         // 「停止」按钮：把取消标志递给训练循环
         o.cancel = Some(std::sync::Arc::clone(&self.cancel));
-        o.batch_size = self.batch_size;
-        o.gradient_accumulation_steps = self.grad_accum;
-        o.block_size = self.block_size;
-        o.n_layer = self.n_layer;
-        o.n_head = self.n_head;
-        o.n_embd = self.n_embd;
-        o.dropout = self.dropout;
-        o.bias = self.bias;
-        o.learning_rate = self.learning_rate;
-        o.max_iters = self.max_iters;
-        o.eval_interval = self.eval_interval;
-        o.log_interval = self.log_interval;
-        o.resume = self.resume;
-        o.seed = self.seed.trim().parse().unwrap_or(1337);
+        o.batch_size = self.params.batch_size;
+        o.gradient_accumulation_steps = self.params.grad_accum;
+        o.block_size = self.params.block_size;
+        o.n_layer = self.params.n_layer;
+        o.n_head = self.params.n_head;
+        o.n_embd = self.params.n_embd;
+        o.dropout = self.params.dropout;
+        o.bias = self.params.bias;
+        o.learning_rate = self.params.learning_rate;
+        o.max_iters = self.params.max_iters;
+        o.eval_interval = self.params.eval_interval;
+        o.log_interval = self.params.log_interval;
+        o.resume = self.params.resume;
+        o.seed = self.params.seed.trim().parse().unwrap_or(1337);
         o.lr = LrConfig {
-            learning_rate: self.learning_rate,
-            warmup_iters: (self.max_iters / 20).max(1),
-            lr_decay_iters: self.max_iters,
-            min_lr: self.learning_rate / 10.0,
+            learning_rate: self.params.learning_rate,
+            warmup_iters: (self.params.max_iters / 20).max(1),
+            lr_decay_iters: self.params.max_iters,
+            min_lr: self.params.learning_rate / 10.0,
             decay_lr: true,
         };
         o
@@ -702,46 +751,59 @@ impl App {
         // 新任务先把上一次的停止请求清掉
         self.cancel.store(false, Ordering::Relaxed);
         let opts = self.train_opts();
-        let out_name = opts.out_dir.file_name().map(|s| s.to_string_lossy().to_string());
+        let out_name = opts
+            .out_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string());
         let tx = self.tx.clone();
         self.phase = Phase::Training;
         self.train_on = true;
         self.progress = (0, opts.max_iters);
         self.curve.clear();
-        self.line(Level::Ok, &format!("开始训练：{} → {}", opts.dataset, opts.out_dir.display()));
-        std::thread::spawn(move || match jobs::train(&opts, &mut reporter(tx.clone())) {
-            Ok(o) => {
-                let _ = tx.send(Msg::Curve(o.curve));
-                if o.stopped {
-                    let _ = tx.send(Msg::Line(
-                        Level::Warn,
-                        format!(
-                            "训练停止：已跑 {} iters，进度已存盘，勾上「续训」可接着跑",
-                            o.iters
-                        ),
-                    ));
-                } else {
-                    let _ = tx.send(Msg::Line(
-                        Level::Ok,
-                        format!("共 {} iters，最好 val loss {:.4}", o.iters, o.best_val_loss),
-                    ));
+        self.line(
+            Level::Ok,
+            &format!("开始训练：{} → {}", opts.dataset, opts.out_dir.display()),
+        );
+        std::thread::spawn(
+            move || match jobs::train(&opts, &mut reporter(tx.clone())) {
+                Ok(o) => {
+                    let _ = tx.send(Msg::Curve(o.curve));
+                    if o.stopped {
+                        let _ = tx.send(Msg::Line(
+                            Level::Warn,
+                            format!(
+                                "训练停止：已跑 {} iters，进度已存盘，勾上「续训」可接着跑",
+                                o.iters
+                            ),
+                        ));
+                    } else {
+                        let _ = tx.send(Msg::Line(
+                            Level::Ok,
+                            format!("共 {} iters，最好 val loss {:.4}", o.iters, o.best_val_loss),
+                        ));
+                    }
+                    if !o.sample.trim().is_empty() {
+                        let _ = tx.send(Msg::Result(o.sample));
+                        let _ = tx.send(Msg::Line(
+                            Level::Muted,
+                            "训练末尾的采样预览已放到右侧「生成结果」".into(),
+                        ));
+                    }
+                    let _ = tx.send(Msg::Finished {
+                        ok: true,
+                        what: if o.stopped {
+                            "训练（已停止）"
+                        } else {
+                            "训练"
+                        }
+                        .into(),
+                        focus: out_name,
+                        pick: None,
+                    });
                 }
-                if !o.sample.trim().is_empty() {
-                    let _ = tx.send(Msg::Result(o.sample));
-                    let _ = tx.send(Msg::Line(
-                        Level::Muted,
-                        "训练末尾的采样预览已放到右侧「生成结果」".into(),
-                    ));
-                }
-                let _ = tx.send(Msg::Finished {
-                    ok: true,
-                    what: if o.stopped { "训练（已停止）" } else { "训练" }.into(),
-                    focus: out_name,
-                    pick: None,
-                });
-            }
-            Err(e) => fail(tx, "训练", e),
-        });
+                Err(e) => fail(tx, "训练", e),
+            },
+        );
     }
 
     fn start_sample(&mut self) {
@@ -753,18 +815,23 @@ impl App {
         o.data_root = self.root.clone();
         o.out_dir = self.root.join("output").join(&self.model);
         o.prompt = self.prompt.clone();
-        o.num_samples = self.num_samples;
-        o.max_new_tokens = self.max_new_tokens;
-        o.temperature = self.temperature;
-        o.top_k = self.top_k;
-        o.seed = self.sample_seed.trim().parse().ok();
+        o.num_samples = self.params.num_samples;
+        o.max_new_tokens = self.params.max_new_tokens;
+        o.temperature = self.params.temperature;
+        o.top_k = self.params.top_k;
+        o.seed = self.params.sample_seed.trim().parse().ok();
         let tx = self.tx.clone();
         self.phase = Phase::Sampling;
         self.result.clear();
         std::thread::spawn(move || match jobs::sample(&o, &mut reporter(tx.clone())) {
             Ok(text) => {
                 let _ = tx.send(Msg::Result(text));
-                let _ = tx.send(Msg::Finished { ok: true, what: "生成".into(), focus: None, pick: None });
+                let _ = tx.send(Msg::Finished {
+                    ok: true,
+                    what: "生成".into(),
+                    focus: None,
+                    pick: None,
+                });
             }
             Err(e) => fail(tx, "生成", e),
         });
@@ -777,13 +844,19 @@ impl App {
         // 就原地重建那个数据集（名字不重新算，写回它自己）
         let mut rebuild_name = String::new();
         if path.is_empty() && pasted.trim().is_empty() {
-            let selected =
-                if self.dataset.trim().is_empty() { "custom".to_string() } else { self.dataset.clone() };
+            let selected = if self.dataset.trim().is_empty() {
+                "custom".to_string()
+            } else {
+                self.dataset.clone()
+            };
             let fallback = crate::data::data_dir(&self.root, &selected).join("input.txt");
             if fallback.is_file() {
                 path = fallback.display().to_string();
                 rebuild_name = selected;
-                self.line(Level::Muted, &format!("没选新文件，用 {} 重建词表", fallback.display()));
+                self.line(
+                    Level::Muted,
+                    &format!("没选新文件，用 {} 重建词表", fallback.display()),
+                );
             }
         }
         let (root, pasted) = (self.root.clone(), pasted);
@@ -797,14 +870,18 @@ impl App {
             let r: Result<(usize, String)> = (|| {
                 if !path.is_empty() {
                     // 重建写回原目录；新文件不传名字，按「文件名__内容hash」自动落目录
-                    let name = if rebuild_name.is_empty() { None } else { Some(rebuild_name.as_str()) };
+                    let name = if rebuild_name.is_empty() {
+                        None
+                    } else {
+                        Some(rebuild_name.as_str())
+                    };
                     jobs::prepare_from_file(&root, name, &PathBuf::from(&path), &mut emit)
                 } else if !pasted.trim().is_empty() {
                     if let Some(why) = jobs::garbled_reason(&pasted) {
                         anyhow::bail!("内容看起来是乱码：{}", why);
                     }
-                    // 粘贴的文本：目录名 = 文本__内容hash（hash 和网页版同一条规则）
-                    let name = jobs::auto_dataset_name("文本", pasted.as_bytes());
+                    // 粘贴的文本：目录名 = 文本_hash前6位_导入时间（老目录不动，新加的按这个格式）
+                    let name = jobs::pasted_dataset_name(pasted.as_bytes());
                     let dir = crate::data::data_dir(&root, &name);
                     let v = crate::data::prepare(&dir, &pasted, 0.1)?;
                     emit(&format!("用粘贴的文本建词表，数据集 {}", name));
@@ -851,7 +928,12 @@ impl App {
             };
             match crate::gradcheck::run(&mut emit) {
                 Ok(ok) => {
-                    let _ = tx.send(Msg::Finished { ok, what: "梯度自检".into(), focus: None, pick: None });
+                    let _ = tx.send(Msg::Finished {
+                        ok,
+                        what: "梯度自检".into(),
+                        focus: None,
+                        pick: None,
+                    });
                 }
                 Err(e) => fail(tx, "梯度自检", e),
             }
@@ -862,7 +944,12 @@ impl App {
 fn fail(tx: Sender<Msg>, what: &str, e: anyhow::Error) {
     // anyhow 的多层上下文用 \n 串起来，逐行显示更好读
     let _ = tx.send(Msg::Line(Level::Err, format!("{}失败：{}", what, e)));
-    let _ = tx.send(Msg::Finished { ok: false, what: what.into(), focus: None, pick: None });
+    let _ = tx.send(Msg::Finished {
+        ok: false,
+        what: what.into(),
+        focus: None,
+        pick: None,
+    });
 }
 
 impl eframe::App for App {
@@ -900,9 +987,11 @@ impl eframe::App for App {
                         if ui
                             .add_enabled(
                                 self.train_on,
-                                egui::Button::new(
-                                    RichText::new("停止").color(if self.train_on { ERR } else { MUTED }),
-                                ),
+                                egui::Button::new(RichText::new("停止").color(if self.train_on {
+                                    ERR
+                                } else {
+                                    MUTED
+                                })),
                             )
                             .clicked()
                         {
@@ -926,6 +1015,11 @@ impl eframe::App for App {
                             if self.help_open {
                                 self.help_pin = 4; // 打开的这几帧把滚动区钉回顶部
                             }
+                        }
+                        ui.add_space(4.0);
+                        // 「重置参数」再往左：训练/生成参数一键回默认值
+                        if ghost(ui, "重置参数").clicked() {
+                            self.reset_params();
                         }
                     });
                 });
@@ -1029,7 +1123,10 @@ impl App {
                     )
                     .clicked()
                 {
-                    if let Some(p) = rfd::FileDialog::new().set_directory(&self.root).pick_folder() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_directory(&self.root)
+                        .pick_folder()
+                    {
                         self.root_draft = p.display().to_string();
                         self.apply_root();
                     }
@@ -1046,8 +1143,11 @@ impl App {
 
     fn ui_dataset(&mut self, ui: &mut egui::Ui) {
         let names: Vec<String> = self.datasets.iter().map(|d| d.name.clone()).collect();
-        let selected =
-            if self.dataset.is_empty() { "（还没有数据集）".to_string() } else { self.dataset.clone() };
+        let selected = if self.dataset.is_empty() {
+            "（还没有数据集）".to_string()
+        } else {
+            self.dataset.clone()
+        };
         // 下拉框铺满卡片宽（留 16 余量，它自己带内边距，给满会冒边）
         let combo_w = ui.available_width() - 16.0;
         let pick = self.dataset.clone();
@@ -1062,12 +1162,17 @@ impl App {
                     "{} tokens / 词表 {} / {}",
                     jobs::fmt(d.chars),
                     d.vocab,
-                    if d.has_bins { "已就绪" } else { "缺 train.bin，请重新建词表" }
+                    if d.has_bins {
+                        "已就绪"
+                    } else {
+                        "缺 train.bin，请重新建词表"
+                    }
                 ))
                 .color(if d.has_bins { MUTED } else { WARN })
                 .size(13.0),
             );
         }
+        ui.label(RichText::new("训练文件").color(MUTED).size(13.0));
         // 路径框吃掉剩余宽、「浏览…」贴右边，间距同样压紧（扣 76 = 浏览 64 + 间距 6 + 余量 6）
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1095,13 +1200,8 @@ impl App {
                 }
             });
         });
-        // 目录名不再让人填：传文件 = 文件名__内容hash，粘贴 = 文本__内容hash，
-        // 和 webGPT 网页版同一条规则 —— 同一文件重传就原地重建
-        ui.label(
-            RichText::new("目录名自动：文件 = 文件名__内容hash，粘贴 = 文本__内容hash；重传同一文件即重建")
-                .color(MUTED)
-                .size(13.0),
-        );
+        // 文件名：文本_hash_时间
+        ui.label(RichText::new("训练文本").color(MUTED).size(13.0));
         // 粘贴框：起步 4 行，最多长到 8 行（当前高度的一倍）就框内滚动 ——
         // 整段长篇粘进来时不能让它把这栏一路顶下去
         let line_h = ui.text_style_height(&egui::TextStyle::Body);
@@ -1112,7 +1212,7 @@ impl App {
             .show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut self.paste_text)
-                        .hint_text("也可以把一段文字粘贴到这里，然后点下面的按钮")
+                        .hint_text("录入一段文本创建词表...(需清空训练文件目录)")
                         .desired_rows(4)
                         .desired_width(ui.available_width())
                         .frame(field_frame()),
@@ -1124,47 +1224,121 @@ impl App {
     }
 
     fn ui_train(&mut self, ui: &mut egui::Ui) {
-        num_row(ui, "batch_size", &mut self.batch_size, 1..=64, &mut self.num_drafts);
-        num_row(ui, "grad_accum", &mut self.grad_accum, 1..=16, &mut self.num_drafts);
-        num_row(ui, "block_size", &mut self.block_size, 16..=1024, &mut self.num_drafts);
-        num_row(ui, "n_layer", &mut self.n_layer, 1..=12, &mut self.num_drafts);
-        num_row(ui, "n_head", &mut self.n_head, 1..=12, &mut self.num_drafts);
-        num_row(ui, "n_embd", &mut self.n_embd, 16..=1024, &mut self.num_drafts);
-        num_row(ui, "max_iters", &mut self.max_iters, 1..=200000, &mut self.num_drafts);
-        num_row(ui, "eval_interval", &mut self.eval_interval, 1..=20000, &mut self.num_drafts);
+        num_row(
+            ui,
+            "batch_size",
+            &mut self.params.batch_size,
+            1..=64,
+            &mut self.num_drafts,
+        );
+        num_row(
+            ui,
+            "grad_accum",
+            &mut self.params.grad_accum,
+            1..=16,
+            &mut self.num_drafts,
+        );
+        num_row(
+            ui,
+            "block_size",
+            &mut self.params.block_size,
+            16..=1024,
+            &mut self.num_drafts,
+        );
+        num_row(
+            ui,
+            "n_layer",
+            &mut self.params.n_layer,
+            1..=12,
+            &mut self.num_drafts,
+        );
+        num_row(
+            ui,
+            "n_head",
+            &mut self.params.n_head,
+            1..=12,
+            &mut self.num_drafts,
+        );
+        num_row(
+            ui,
+            "n_embd",
+            &mut self.params.n_embd,
+            16..=1024,
+            &mut self.num_drafts,
+        );
+        num_row(
+            ui,
+            "max_iters",
+            &mut self.params.max_iters,
+            1..=200000,
+            &mut self.num_drafts,
+        );
+        num_row(
+            ui,
+            "eval_interval",
+            &mut self.params.eval_interval,
+            1..=20000,
+            &mut self.num_drafts,
+        );
         ui.horizontal(|ui| {
             label_cell(ui, "learning_rate");
             ui.add_sized(
                 Vec2::new(180.0, ROW_H),
-                egui::DragValue::new(&mut self.learning_rate)
+                egui::DragValue::new(&mut self.params.learning_rate)
                     .speed(0.0001)
                     .max_decimals(6),
             );
         });
         ui.horizontal(|ui| {
             label_cell(ui, "dropout");
-            ui.add_sized(Vec2::new(240.0, ROW_H), egui::Slider::new(&mut self.dropout, 0.0..=0.8));
+            ui.add_sized(
+                Vec2::new(240.0, ROW_H),
+                egui::Slider::new(&mut self.params.dropout, 0.0..=0.8),
+            );
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add_sized(Vec2::new(70.0, ROW_H), egui::Checkbox::new(&mut self.bias, "bias"));
-            ui.add_sized(Vec2::new(70.0, ROW_H), egui::Checkbox::new(&mut self.resume, "续训"));
+            ui.add_sized(
+                Vec2::new(70.0, ROW_H),
+                egui::Checkbox::new(&mut self.params.bias, "bias"),
+            );
+            ui.add_sized(
+                Vec2::new(70.0, ROW_H),
+                egui::Checkbox::new(&mut self.params.resume, "续训"),
+            );
             label_cell(ui, "seed");
             ui.add_sized(
                 Vec2::new(72.0, ROW_H),
-                egui::TextEdit::singleline(&mut self.seed).frame(field_frame()),
+                egui::TextEdit::singleline(&mut self.params.seed).frame(field_frame()),
             );
         });
-        ui.label(RichText::new("输出到 output\\<数据集名>\\").color(MUTED).size(13.0));
-        if primary(ui, if self.resume { "继续训练" } else { "开始训练" }, !self.busy()).clicked() {
+        ui.label(
+            RichText::new("输出到 output\\<数据集名>\\")
+                .color(MUTED)
+                .size(13.0),
+        );
+        if primary(
+            ui,
+            if self.params.resume {
+                "继续训练"
+            } else {
+                "开始训练"
+            },
+            !self.busy(),
+        )
+        .clicked()
+        {
             self.start_train();
         }
     }
 
     fn ui_sample(&mut self, ui: &mut egui::Ui) {
         let names: Vec<String> = self.models.iter().map(|m| m.name.clone()).collect();
-        let selected =
-            if self.model.is_empty() { "（还没有模型）".to_string() } else { self.model.clone() };
+        let selected = if self.model.is_empty() {
+            "（还没有模型）".to_string()
+        } else {
+            self.model.clone()
+        };
         let combo_w = ui.available_width() - 16.0;
         let pick = self.model.clone();
         dropdown_ui(ui, &selected, combo_w, |ui| {
@@ -1178,7 +1352,11 @@ impl App {
                     "iter {} / val loss {:.3} / 词表来自 {} / {}",
                     m.iter_num,
                     m.best_val_loss,
-                    if m.dataset.is_empty() { "?" } else { &m.dataset },
+                    if m.dataset.is_empty() {
+                        "?"
+                    } else {
+                        &m.dataset
+                    },
                     jobs::human_size(m.size)
                 ))
                 .color(MUTED)
@@ -1192,21 +1370,39 @@ impl App {
                 .desired_width(ui.available_width() - 24.0)
                 .frame(field_frame()),
         );
-        num_row(ui, "num_samples", &mut self.num_samples, 1..=20, &mut self.num_drafts);
-        num_row(ui, "max_new_tokens", &mut self.max_new_tokens, 8..=2000, &mut self.num_drafts);
+        num_row(
+            ui,
+            "num_samples",
+            &mut self.params.num_samples,
+            1..=20,
+            &mut self.num_drafts,
+        );
+        num_row(
+            ui,
+            "max_new_tokens",
+            &mut self.params.max_new_tokens,
+            8..=2000,
+            &mut self.num_drafts,
+        );
         ui.horizontal(|ui| {
             label_cell(ui, "temperature");
             ui.add_sized(
                 Vec2::new(240.0, ROW_H),
-                egui::Slider::new(&mut self.temperature, 0.1..=2.0),
+                egui::Slider::new(&mut self.params.temperature, 0.1..=2.0),
             );
         });
-        num_row(ui, "top_k", &mut self.top_k, 1..=5000, &mut self.num_drafts);
+        num_row(
+            ui,
+            "top_k",
+            &mut self.params.top_k,
+            1..=5000,
+            &mut self.num_drafts,
+        );
         ui.horizontal(|ui| {
             label_cell(ui, "seed（空=随机）");
             ui.add_sized(
                 Vec2::new(180.0, ROW_H),
-                egui::TextEdit::singleline(&mut self.sample_seed).frame(field_frame()),
+                egui::TextEdit::singleline(&mut self.params.sample_seed).frame(field_frame()),
             );
         });
         if primary(ui, "生成文本", !self.busy()).clicked() {
@@ -1225,7 +1421,11 @@ impl App {
                 ui.label(RichText::new("loss 曲线").size(15.0).strong().color(TEXT));
                 ui.add_space(8.0);
                 if self.curve.len() < 2 {
-                    ui.label(RichText::new("跑起来之后这里画 loss 走势。").color(MUTED).size(13.0));
+                    ui.label(
+                        RichText::new("跑起来之后这里画 loss 走势。")
+                            .color(MUTED)
+                            .size(13.0),
+                    );
                 } else {
                     draw_curve(ui, &self.curve);
                 }
@@ -1247,24 +1447,34 @@ impl App {
                         if ghost(ui, "清空").clicked() {
                             cleared = true;
                         }
-                        ui.label(RichText::new(format!("{} 行", lines.len())).color(MUTED).size(13.0));
+                        ui.label(
+                            RichText::new(format!("{} 行", lines.len()))
+                                .color(MUTED)
+                                .size(13.0),
+                        );
                     });
                 });
                 ui.add_space(8.0);
                 let skip = lines.len().saturating_sub(LOG_VIEW);
-                ScrollArea::vertical().auto_shrink([false; 2]).stick_to_bottom(true).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if skip > 0 {
-                        ui.label(
-                            RichText::new(format!("（上面 {} 行没画，只留最近 {} 行）", skip, LOG_VIEW))
+                ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if skip > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "（上面 {} 行没画，只留最近 {} 行）",
+                                    skip, LOG_VIEW
+                                ))
                                 .color(MUTED)
                                 .size(12.5),
-                        );
-                    }
-                    for (i, (level, text)) in lines[skip..].iter().enumerate() {
-                        log_row(ui, *level, text, i % 2 == 1);
-                    }
-                });
+                            );
+                        }
+                        for (i, (level, text)) in lines[skip..].iter().enumerate() {
+                            log_row(ui, *level, text, i % 2 == 1);
+                        }
+                    });
             });
         self.log = lines;
         if cleared {
@@ -1288,17 +1498,19 @@ impl App {
                             .size(13.0),
                     );
                 } else {
-                    ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        // 一段一段贴，段与段之间留 item_spacing：整块糊在一起就是这个原因
-                        for para in self.result.split('\n') {
-                            if para.trim().is_empty() {
-                                ui.add_space(8.0);
-                            } else {
-                                ui.label(RichText::new(para).size(14.5).color(TEXT));
+                    ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            // 一段一段贴，段与段之间留 item_spacing：整块糊在一起就是这个原因
+                            for para in self.result.split('\n') {
+                                if para.trim().is_empty() {
+                                    ui.add_space(8.0);
+                                } else {
+                                    ui.label(RichText::new(para).size(14.5).color(TEXT));
+                                }
                             }
-                        }
-                    });
+                        });
                 }
             });
     }
@@ -1389,10 +1601,12 @@ fn apply_look(ctx: &egui::Context) {
             (egui::TextStyle::Button, 14.5),
             (egui::TextStyle::Heading, 19.0),
         ] {
-            s.text_styles.insert(style, egui::FontId::proportional(size));
+            s.text_styles
+                .insert(style, egui::FontId::proportional(size));
         }
         // 日志、曲线数字走等宽；apply_fonts 把黑体同时挂进了两个 family，汉字不会变方块
-        s.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.5));
+        s.text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.5));
     });
 }
 
@@ -1406,9 +1620,10 @@ fn apply_fonts(ctx: &egui::Context) {
         "C:/Windows/Fonts/simsun.ttc",
     ] {
         if let Ok(bytes) = std::fs::read(candidate) {
-            fonts
-                .font_data
-                .insert("hei".to_owned(), std::sync::Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "hei".to_owned(),
+                std::sync::Arc::new(FontData::from_owned(bytes)),
+            );
             for fam in [FontFamily::Proportional, FontFamily::Monospace] {
                 let list = fonts.families.entry(fam).or_default();
                 if !list.iter().any(|n| n == "hei") {
@@ -1460,17 +1675,23 @@ fn field_frame() -> egui::Frame {
 /// 32 高、强调色实心、深色字。原来铺满整行 —— 行宽一旦算岔就直接冒出卡片，
 /// 居中定宽最稳当；40 高又太胖，压到 32 和输入框一个体量
 fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    let (fill, fg) = if enabled { (ACCENT, ON_ACCENT) } else { (CARD_ALT, MUTED) };
+    let (fill, fg) = if enabled {
+        (ACCENT, ON_ACCENT)
+    } else {
+        (CARD_ALT, MUTED)
+    };
     let w = (ui.available_width() - 24.0).min(320.0);
     let mut resp = None;
     ui.vertical_centered(|ui| {
-        resp = Some(ui.add_enabled(
-            enabled,
-            egui::Button::new(RichText::new(text).size(15.0).strong().color(fg))
-                .fill(fill)
-                .min_size(Vec2::new(w, 32.0))
-                .stroke(Stroke::NONE),
-        ));
+        resp = Some(
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(text).size(15.0).strong().color(fg))
+                    .fill(fill)
+                    .min_size(Vec2::new(w, 32.0))
+                    .stroke(Stroke::NONE),
+            ),
+        );
     });
     resp.unwrap()
 }
@@ -1572,10 +1793,19 @@ fn status_pill(ui: &mut egui::Ui, phase: Phase, progress: (usize, usize), loss: 
                 if busy {
                     ui.spinner();
                 }
-                ui.label(RichText::new(name).size(13.5).color(if busy { ACCENT } else { MUTED }));
+                ui.label(
+                    RichText::new(name)
+                        .size(13.5)
+                        .color(if busy { ACCENT } else { MUTED }),
+                );
                 let (i, t) = progress;
                 if busy && t > 0 {
-                    ui.label(RichText::new(format!("{i} / {t}")).monospace().size(13.5).color(TEXT));
+                    ui.label(
+                        RichText::new(format!("{i} / {t}"))
+                            .monospace()
+                            .size(13.5)
+                            .color(TEXT),
+                    );
                     ui.add(
                         egui::ProgressBar::new(i as f32 / t as f32)
                             .desired_width(190.0)
@@ -1585,7 +1815,10 @@ fn status_pill(ui: &mut egui::Ui, phase: Phase, progress: (usize, usize), loss: 
                 }
                 if loss > 0.0 {
                     ui.label(
-                        RichText::new(format!("loss {loss:.4}")).monospace().size(13.5).color(ACCENT),
+                        RichText::new(format!("loss {loss:.4}"))
+                            .monospace()
+                            .size(13.5)
+                            .color(ACCENT),
                     );
                 }
             });
@@ -1620,7 +1853,9 @@ fn num_row(
 ) {
     ui.horizontal(|ui| {
         label_cell(ui, label);
-        let draft = drafts.entry(label.to_string()).or_insert_with(|| v.to_string());
+        let draft = drafts
+            .entry(label.to_string())
+            .or_insert_with(|| v.to_string());
         let resp = ui.add_sized(
             Vec2::new(180.0, ROW_H),
             egui::TextEdit::singleline(draft)
@@ -1680,7 +1915,11 @@ fn log_row(ui: &mut egui::Ui, level: Level, text: &str, striped: bool) {
                 );
             }
             // 定宽一行，超出的截断成 …，鼠标停上去看全文：日志最怕折行，一折就对不齐
-            ui.add(egui::Label::new(rt).truncate().show_tooltip_when_elided(true));
+            ui.add(
+                egui::Label::new(rt)
+                    .truncate()
+                    .show_tooltip_when_elided(true),
+            );
         },
     );
 }
@@ -1701,7 +1940,10 @@ fn draw_curve(ui: &mut egui::Ui, curve: &[f32]) {
     for i in 1..4 {
         let y = rect.top() + rect.height() * i as f32 / 4.0;
         painter.line_segment(
-            [egui::pos2(rect.left() + 1.0, y), egui::pos2(rect.right() - 1.0, y)],
+            [
+                egui::pos2(rect.left() + 1.0, y),
+                egui::pos2(rect.right() - 1.0, y),
+            ],
             Stroke::new(1.0, LINE_C),
         );
     }
@@ -1716,8 +1958,20 @@ fn draw_curve(ui: &mut egui::Ui, curve: &[f32]) {
         .collect();
     painter.add(egui::Shape::line(pts, Stroke::new(2.0, ACCENT)));
     let font = egui::FontId::monospace(12.5);
-    painter.text(rect.left_bottom() + egui::vec2(6.0, -6.0), egui::Align2::LEFT_BOTTOM, format!("{min:.2}"), font.clone(), MUTED);
-    painter.text(rect.left_top() + egui::vec2(6.0, 6.0), egui::Align2::LEFT_TOP, format!("{max:.2}"), font.clone(), MUTED);
+    painter.text(
+        rect.left_bottom() + egui::vec2(6.0, -6.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{min:.2}"),
+        font.clone(),
+        MUTED,
+    );
+    painter.text(
+        rect.left_top() + egui::vec2(6.0, 6.0),
+        egui::Align2::LEFT_TOP,
+        format!("{max:.2}"),
+        font.clone(),
+        MUTED,
+    );
     painter.text(
         rect.right_top() + egui::vec2(-6.0, 6.0),
         egui::Align2::RIGHT_TOP,
@@ -1731,7 +1985,10 @@ fn reporter(tx: Sender<Msg>) -> Reporter {
     let tx2 = tx.clone();
     Reporter {
         on_log: Box::new(move |s: &str| {
-            let level = if s.starts_with("训练结束") || s.starts_with("保存 checkpoint") || s.starts_with("最终") {
+            let level = if s.starts_with("训练结束")
+                || s.starts_with("保存 checkpoint")
+                || s.starts_with("最终")
+            {
                 Level::Ok
             } else if s.starts_with("step ") || s.starts_with("iter ") {
                 Level::Muted
